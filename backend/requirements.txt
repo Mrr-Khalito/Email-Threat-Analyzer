@@ -1,0 +1,7 @@
+fastapi          # API framework
+uvicorn          # ASGI server to run FastAPI
+pydantic         # Data validation (used by FastAPI)
+transformers     # Hugging Face Transformers for AI model
+torch            # PyTorch backend for AI
+email-validator  # Validate email formats
+python-multipart # If you want to handle email attachments later
