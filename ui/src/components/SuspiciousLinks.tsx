@@ -110,8 +110,8 @@ export default function SuspiciousLinks({ links }: Props) {
       const parsed = new URL(urlStr);
       return {
         href: parsed.href,
-        protocol: parsed.protocol, 
-        host: parsed.host, 
+        protocol: parsed.protocol,
+        host: parsed.host,
         hostname: parsed.hostname,
         port: parsed.port,
         pathname: parsed.pathname,

@@ -22,6 +22,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent / "data"
 DATASETS_FILE = BASE_DIR / "datasets.json"
 DOMAIN_BLACKLIST_FILE = BASE_DIR / "domains.json"
 
+
 # ===========================================
 # Utilities
 # ===========================================

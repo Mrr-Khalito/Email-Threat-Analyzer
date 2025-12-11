@@ -29,6 +29,7 @@ SHORTENER_DOMAINS = {
     "bitly.com",
 }
 
+
 # -------------------------
 # Load domain config
 # -------------------------
@@ -54,6 +55,7 @@ for item in _DOMAINS_DATA.get("known_brands", []):
     if len(parts) == 2:
         brand, domain = parts[0].strip().lower(), parts[1].strip().lower()
         KNOWN_BRANDS[brand] = domain
+
 
 # -------------------------
 # Helpers

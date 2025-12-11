@@ -188,7 +188,7 @@ def generate_suggestions(
         )
     elif risk_label == "Low":
         recs.add(
-            "Low risk: Email appears benign but remain cautious and avoid sharing sensitive information."
+            "Low risk: Email appears friendly but remain cautious and avoid sharing sensitive information."
         )
         recs.add("If the message requests unusual actions, verify via another channel.")
     else:  # Safe

@@ -10,8 +10,8 @@ type Props = {
   onDownload: () => void;
 };
 
-const SAMPLE_EMAIL = `From: Account Security <alerts@northbridge-financial.example>
-Reply-To: Security Department <verification@northbridge-financial.example>
+const SAMPLE_EMAIL = `From: Account Security <alerts@northbridge-financial.com>
+Reply-To: Security Department <verification@northbridge-financial.com>
 Subject: Important Notice: Unusual Activity Detected on Your Account
 
 Dear Valued Customer,
