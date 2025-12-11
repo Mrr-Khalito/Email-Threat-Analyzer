@@ -13,6 +13,7 @@ from app.utils import (
     URL_REGEX,
     SUSPICIOUS_TLDS,
     KNOWN_BLACKLIST,
+    detect_suspicious_domain,
 )
 
 # ===========================================
@@ -27,7 +28,7 @@ DOMAIN_BLACKLIST_FILE = BASE_DIR / "domains.json"
 # Utilities
 # ===========================================
 def _read_lines_file(path: Path) -> Set[str]:
-    """Read a simple one-item-per-line file into a lowercased set."""
+
     if not path.exists():
         return set()
     try:
@@ -38,7 +39,7 @@ def _read_lines_file(path: Path) -> Set[str]:
 
 
 def _normalize_domain_entry(entry: Optional[str]) -> Optional[str]:
-    """Normalize an entry which may be a host or a full URL to a host-only domain."""
+
     if not entry:
         return None
     entry = entry.strip().lower()
@@ -54,34 +55,53 @@ def _normalize_domain_entry(entry: Optional[str]) -> Optional[str]:
 
 
 def load_domain_blacklist() -> Set[str]:
-    """
-    Return a normalized set of blacklisted domains.
-    Merges domain_blacklist.txt (if present) with KNOWN_BLACKLIST from utils.
-    Entries are normalized to hostnames (no scheme, no trailing slash) and lowercased.
-    """
-    file_entries = _read_lines_file(DOMAIN_BLACKLIST_FILE)
+
     result: Set[str] = set()
 
-    # Normalize file entries
-    for e in file_entries:
-        nd = _normalize_domain_entry(e)
-        if nd:
-            result.add(nd)
-
-    # Normalize and merge KNOWN_BLACKLIST from utils (already lowercased but may include subdomains)
+    # Start with KNOWN_BLACKLIST from utils (already normalized/lowercase)
     for e in KNOWN_BLACKLIST:
         nd = _normalize_domain_entry(e)
         if nd:
             result.add(nd)
 
+    # If DOMAIN_BLACKLIST_FILE exists, try to read it intelligently
+    if DOMAIN_BLACKLIST_FILE.exists():
+        try:
+            # If it's a JSON file, try to parse 'known_blacklist' from it
+            if DOMAIN_BLACKLIST_FILE.suffix.lower() == ".json":
+                with DOMAIN_BLACKLIST_FILE.open("r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                if isinstance(data, dict):
+                    for e in data.get("known_blacklist", []):
+                        nd = _normalize_domain_entry(e)
+                        if nd:
+                            result.add(nd)
+                else:
+                    # fallback to line-by-line if JSON structure unexpected
+                    for line in DOMAIN_BLACKLIST_FILE.read_text(
+                        encoding="utf-8"
+                    ).splitlines():
+                        line = line.strip()
+                        if line:
+                            nd = _normalize_domain_entry(line)
+                            if nd:
+                                result.add(nd)
+            else:
+                # plain text file: one domain per line
+                file_entries = _read_lines_file(DOMAIN_BLACKLIST_FILE)
+                for e in file_entries:
+                    nd = _normalize_domain_entry(e)
+                    if nd:
+                        result.add(nd)
+        except Exception:
+            # If anything fails, keep whatever we've gathered so far (KNOWN_BLACKLIST)
+            pass
+
     return result
 
 
 def _is_domain_in_blacklist(domain: Optional[str], blacklist: Set[str]) -> bool:
-    """
-    Check a domain against blacklist entries, supporting subdomain matches.
-    Example: domain 'pay.mojdpd.si' matches blacklist entry 'mojdpd.si'.
-    """
+
     if not domain:
         return False
     domain = domain.lower().lstrip("www.")
@@ -98,11 +118,7 @@ def _is_domain_in_blacklist(domain: Optional[str], blacklist: Set[str]) -> bool:
 # Datasets loader
 # ===========================================
 def _load_datasets() -> Tuple[Dict[str, int], Dict[str, List[str]]]:
-    """
-    Loads datasets.json and returns:
-      - phrase_weights: dict mapping phrase -> weight (int)
-      - categories: dict mapping category_name -> list of phrases
-    """
+
     phrase_weights: Dict[str, int] = {}
     categories: Dict[str, List[str]] = {}
 
@@ -159,26 +175,24 @@ def has_suspicious_tld(url: str) -> bool:
 
 
 def is_blacklisted_domain(url: str) -> bool:
-    """
-    Determine if the URL's host (or its parent domains) are present in the blacklist.
-    Supports matching subdomains against base blacklist entries.
-    """
+
     domain = get_domain(url)
     return _is_domain_in_blacklist(domain, BLACKLISTED_DOMAINS)
 
 
 def extract_links(text: str) -> List[str]:
-    """Extract URLs from text using utils.URL_REGEX and normalize."""
+
     matches = [normalize_url(m.group(0)) for m in URL_REGEX.finditer(text or "")]
     return list(dict.fromkeys(matches))  # preserves order, removes duplicates
 
 
 def flag_suspicious_links(links: List[str]) -> Set[str]:
-    """Return flagged links based on IP, HTTP, shorteners, TLD, blacklist, length, or excessive encoding."""
+
     flagged = set()
     for link in links:
         l = normalize_url(link)
         try:
+            # Existing heuristics (conservative)
             if (
                 is_ip_url(l)
                 or is_plain_http(l)
@@ -189,6 +203,14 @@ def flag_suspicious_links(links: List[str]) -> Set[str]:
                 or len(re.findall(r"%[0-9A-Fa-f]{2}", l)) > 6
             ):
                 flagged.add(l)
+                continue
+
+            # New: run advanced domain detection from utils
+            det = detect_suspicious_domain(l)
+            if det.get("is_suspicious"):
+                flagged.add(l)
+                continue
+
         except Exception:
             # If any helper fails for a link, flag it conservatively.
             flagged.add(l)
@@ -208,7 +230,7 @@ def _normalize_text_for_matching(text: str) -> str:
 
 
 def get_matched_phrases(text: str) -> Set[str]:
-    """Return unique matched phrases from PHRASES_SORTED."""
+
     lowered = _normalize_text_for_matching(text)
     matched: Set[str] = set()
     for phrase in PHRASES_SORTED:
