@@ -30,9 +30,14 @@ def analyze_email(email_text: str) -> Dict:
     # Extract all links
     all_links = extract_links(email_text)
 
+    # Extract attachment filenames if present (simple, best-effort)
+    attachments = extract_attachments_from_text(email_text)
+
     # Compute individual & composite risk scores (this also runs domain checks & advanced detection)
     sender_email = headers.get("from")
-    scores = compute_composite_score(email_text, all_links, sender_email=sender_email)
+    scores = compute_composite_score(
+        email_text, all_links, sender_email=sender_email, attachments=attachments
+    )
     composite_score = scores.get("composite", 0)
 
     # Final flagged links (scoring returns unified flagged_links)
@@ -55,11 +60,11 @@ def analyze_email(email_text: str) -> Dict:
     link_risks = compute_link_risks(enriched_links, domain_check)
 
     # Determine risk label
-    if composite_score >= 70:
+    if composite_score >= 75:
         risk_label = "High"
-    elif composite_score >= 30:
+    elif composite_score >= 45:
         risk_label = "Medium"
-    elif composite_score >= 5:
+    elif composite_score >= 15:
         risk_label = "Low"
     else:
         risk_label = "Safe"
@@ -86,6 +91,7 @@ def analyze_email(email_text: str) -> Dict:
         "social": scores.get("social", 0),
         "domain_check": domain_check,
         "domain_score": scores.get("domain_score", 0),
+        "attachments": attachments,
         "risk_label": risk_label,
         "risk_score": composite_score,
         "suggestions": suggestions,
@@ -110,6 +116,31 @@ def extract_email_headers(email_text: str) -> Dict[str, Optional[str]]:
         "replyTo": reply_match.group(1).strip() if reply_match else None,
         "subject": subject_match.group(1).strip() if subject_match else None,
     }
+
+
+# ============================================================
+# ATTACHMENT EXTRACTION (small helper)
+# ============================================================
+def extract_attachments_from_text(email_text: str) -> Optional[List[str]]:
+
+    if not email_text:
+        return None
+    # Search for common patterns (case-insensitive)
+    m = re.search(
+        r"^Attachment(?:s)?:\s*(.+)$", email_text, re.MULTILINE | re.IGNORECASE
+    )
+    if not m:
+        return None
+    raw = m.group(1).strip()
+    # Split by comma/semicolon and strip parentheses/notes
+    parts = re.split(r"[;,]", raw)
+    cleaned = []
+    for p in parts:
+        # remove surrounding parentheses and notes like "(do not open unexpected attachments)"
+        p = re.sub(r"\(.*?\)", "", p).strip()
+        if p:
+            cleaned.append(p)
+    return cleaned if cleaned else None
 
 
 # ============================================================

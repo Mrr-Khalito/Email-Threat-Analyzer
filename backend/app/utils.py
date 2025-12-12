@@ -18,13 +18,11 @@ OTHERS_FILE = BASE_DIR / "others.json"
 # -------------------------
 URL_REGEX = re.compile(r"https?://[^\s'\"()<>\{\}]+", re.IGNORECASE)
 
+
 # -------------------------
 # Strict loaders (no fallbacks)
 # -------------------------
-
-
 def _load_json_strict(path: Path) -> Any:
-
     if not path.exists():
         raise FileNotFoundError(f"Required configuration file missing: {path}")
     try:
@@ -86,6 +84,16 @@ for item in _DOMAINS_DATA.get("known_brands", []):
         raise ValueError("brand and domain in known_brands items must be non-empty")
     KNOWN_BRANDS[brand] = domain
 
+# Optional trusted domains (to reduce false positives on widely-known safe domains)
+# This key is optional in domains.json (or others.json). If present it should be a list.
+TRUSTED_DOMAINS = set()
+for src in (_DOMAINS_DATA,):  # future: could include others.json if desired
+    for d in (
+        src.get("trusted_domains", [])
+        if isinstance(src.get("trusted_domains", []), list)
+        else []
+    ):
+        TRUSTED_DOMAINS.add(str(d).strip().lower())
 
 _OTHERS_DATA = _load_others_json()
 
@@ -98,17 +106,23 @@ def _normalize_tld_entry(t: Any) -> str:
     return t if t.startswith(".") else ("." + t)
 
 
-SUSPICIOUS_TLDS = set(_normalize_tld_entry(t) for t in _OTHERS_DATA["suspicious_tlds"])  # type: ignore
+SUSPICIOUS_TLDS = set(
+    _normalize_tld_entry(t) for t in _OTHERS_DATA["suspicious_tlds"]
+)  # type: ignore
 
 # Shortener domains
 if not isinstance(_OTHERS_DATA["shortener_domains"], list):
     raise ValueError("shortener_domains must be a list of domain strings")
-SHORTENER_DOMAINS = set(d.strip().lower() for d in _OTHERS_DATA["shortener_domains"])  # type: ignore
+SHORTENER_DOMAINS = set(
+    d.strip().lower() for d in _OTHERS_DATA["shortener_domains"]
+)  # type: ignore
 
 # Suspicious keywords
 if not isinstance(_OTHERS_DATA["suspicious_keywords"], list):
     raise ValueError("suspicious_keywords must be a list of strings")
-SUSPICIOUS_KEYWORDS = set(k.strip().lower() for k in _OTHERS_DATA["suspicious_keywords"])  # type: ignore
+SUSPICIOUS_KEYWORDS = set(
+    k.strip().lower() for k in _OTHERS_DATA["suspicious_keywords"]
+)  # type: ignore
 
 # Lookalike map must be an object mapping characters/strings to strings
 if not isinstance(_OTHERS_DATA["lookalike_map"], dict):
@@ -123,8 +137,6 @@ for k, v in _OTHERS_DATA["lookalike_map"].items():
 # -------------------------
 # Helpers
 # -------------------------
-
-
 def unique_list(lst: List[str]) -> List[str]:
     seen = set()
     result = []
@@ -175,8 +187,6 @@ def is_shortener(url: str) -> bool:
 # -------------------------
 # Domain normalization
 # -------------------------
-
-
 def _normalize_unicode_label(label: str) -> str:
     if not label:
         return label
@@ -193,22 +203,28 @@ LOOKALIKE_MAP = LOOKALIKE_MAP
 
 
 def _replace_lookalikes(s: str) -> str:
+
     if not s:
         return s
     s = _normalize_unicode_label(s)
+
+    # quick heuristics also
     s = s.replace("rn", "m")
     s = s.replace("vv", "w")
-    out = []
-    for ch in s:
-        out.append(LOOKALIKE_MAP.get(ch, ch))
-    return "".join(out)
+
+    # Replace multi-char keys first to avoid partial collisions
+    # Sort keys by length descending
+    keys = sorted(LOOKALIKE_MAP.keys(), key=lambda k: -len(k))
+    out = s
+    for k in keys:
+        if k in out:
+            out = out.replace(k, LOOKALIKE_MAP[k])
+    return out
 
 
 # -------------------------
 # Email / Domain helpers
 # -------------------------
-
-
 def _normalize_domain_name(domain: Optional[str]) -> Optional[str]:
     if not domain:
         return None
@@ -232,45 +248,101 @@ def get_domain_from_email(addr: Optional[str]) -> Optional[str]:
     return None
 
 
+def _try_decode_punycode(domain: str) -> Optional[str]:
+
+    try:
+        # decode full domain (may raise)
+        # We decode each label separately to avoid failure on mixed labels
+        labels = []
+        for lbl in domain.split("."):
+            try:
+                # encode to ascii then decode idna if label is punycode
+                if lbl.startswith("xn--"):
+                    labels.append(lbl.encode("ascii").decode("idna"))
+                else:
+                    labels.append(lbl)
+            except Exception:
+                labels.append(lbl)
+        return ".".join(labels)
+    except Exception:
+        return None
+
+
 def get_brand_for_domain(domain: Optional[str]) -> Optional[str]:
+
     domain = _normalize_domain_name(domain)
     if not domain:
         return None
+
+    # direct canonical match
     for brand, brand_domain in KNOWN_BRANDS.items():
         if domain == brand_domain or domain.endswith("." + brand_domain):
             return brand
+
+    # brand substring match (e.g., paypal in accounts.paypal.example)
     for brand, brand_domain in KNOWN_BRANDS.items():
         if brand in domain and domain != brand_domain:
             return brand
+
+    # attempt punycode decode and compare (useful if domain is xn--...)
+    decoded = _try_decode_punycode(domain)
+    if decoded and decoded != domain:
+        for brand in KNOWN_BRANDS.keys():
+            if brand in decoded:
+                return brand
+        # also check replaced lookalikes on decoded
+        sub = _replace_lookalikes(decoded)
+        for brand in KNOWN_BRANDS.keys():
+            if brand in sub:
+                return brand
+
+    # replace unicode lookalikes in original domain and retry
     substituted = _replace_lookalikes(domain)
     for brand in KNOWN_BRANDS.keys():
         if brand in substituted:
             return brand
+
+    # digits to letters substitution attempt
     digits_to_letters = domain.translate(
         str.maketrans({"0": "o", "1": "i", "3": "e", "5": "s", "7": "t"})
     )
     for brand in KNOWN_BRANDS.keys():
         if brand in digits_to_letters:
             return brand
+
     return None
+
+
+def is_domain_whitelisted(domain: Optional[str]) -> bool:
+
+    domain = _normalize_domain_name(domain)
+    if not domain:
+        return False
+    if domain in TRUSTED_DOMAINS:
+        return True
+    # if domain is exactly a canonical known brand domain or subdomain of it
+    for bd in KNOWN_BRANDS.values():
+        if domain == bd or domain.endswith("." + bd):
+            return True
+    return False
 
 
 # -------------------------
 # Suspicious domain detection
 # -------------------------
-
-
 def detect_suspicious_domain(
     url: str, sender_brand: Optional[str] = None
 ) -> Dict[str, Any]:
+
     domain = get_domain(url)
     domain_norm = _normalize_domain_name(domain)
-    reasons = []
+    reasons: List[str] = []
     tags: List[str] = []
 
     if not domain_norm:
         return {"domain": domain, "is_suspicious": False, "reasons": [], "tags": []}
 
+    # critical checks we always perform
     if domain_norm in KNOWN_BLACKLIST:
         reasons.append("blacklisted")
         tags.append("blacklist")
@@ -291,41 +363,53 @@ def detect_suspicious_domain(
             "tags": tags,
         }
 
+    # Always flag technical weaknesses
+    if is_plain_http(url):
+        reasons.append("plain_http")
+        tags.append("http")
+
+    if is_shortener(url):
+        reasons.append("shortener")
+        tags.append("short")
+
     for tld in SUSPICIOUS_TLDS:
         if domain_norm.endswith(tld):
             reasons.append("suspicious_tld")
             tags.append("tld")
             break
 
-    if is_shortener(url):
-        reasons.append("shortener")
-        tags.append("short")
-
-    if is_plain_http(url):
-        reasons.append("plain_http")
-        tags.append("http")
-
+    # suspicious keyword in domain (e.g., 'secure', 'login', 'account')
     for kw in SUSPICIOUS_KEYWORDS:
         if kw in domain_norm:
             reasons.append("suspicious_keyword")
             tags.append(kw)
             break
 
+    # structural heuristics
     dash_count = domain_norm.count("-")
     if dash_count >= 2:
         reasons.append("weird_dash_pattern")
         tags.append("dashy")
 
+    # brand detection
     link_brand = get_brand_for_domain(domain_norm)
 
+    # infer sender_brand if not provided (best-effort)
     if not sender_brand:
         sender_brand = get_brand_for_domain(domain_norm)
 
+    # If the domain is trusted (whitelisted or canonical brand domain), avoid
+    # aggressive brand-appearance flags. Still keep technical flags above.
+    trusted = is_domain_whitelisted(domain_norm)
+
+    # If sender_brand is known, compare expected canonical domain vs actual.
     if sender_brand:
         canonical = KNOWN_BRANDS.get(sender_brand)
         if canonical and not (
             domain_norm == canonical or domain_norm.endswith("." + canonical)
         ):
+            # The domain is not the canonical expected domain.
+            # Check for homograph / digit substitution first (using lookalike replacement)
             substituted = _replace_lookalikes(domain_norm)
             if sender_brand in substituted and sender_brand not in domain_norm:
                 reasons.append("homograph")
@@ -336,13 +420,18 @@ def detect_suspicious_domain(
             if sender_brand in digits_to_letters and sender_brand not in domain_norm:
                 reasons.append("digit_substitution")
                 tags.append("digit_substitution")
+
+            # If domain literally contains the sender_brand token it's impersonation
             if sender_brand in domain_norm:
                 reasons.append("impersonation")
                 tags.append("impersonation")
+
             if dash_count >= 1 and sender_brand in domain_norm:
                 reasons.append("brand_dash_impostor")
                 tags.append("brand_impostor")
 
+    # If the link itself maps to a brand (from known list) but domain does not equal canonical,
+    # flag possible mismatch unless the domain is trusted.
     if (
         link_brand
         and KNOWN_BRANDS.get(link_brand)
@@ -358,17 +447,18 @@ def detect_suspicious_domain(
         reasons.append("link_brand_mismatch")
         tags.append("brand_mismatch")
 
-    for brand in KNOWN_BRANDS.keys():
-        if (
-            brand in domain_norm
-            and KNOWN_BRANDS.get(brand) != domain_norm
-            and brand not in tags
-        ):
-            reasons.append("brand_appears_in_domain")
-            tags.append("brand_appears")
+    # Brand appears in domain (generic) - avoid for trusted canonical domains
+    if not trusted:
+        for brand in KNOWN_BRANDS.keys():
+            if (
+                brand in domain_norm
+                and KNOWN_BRANDS.get(brand) != domain_norm
+                and brand not in tags
+            ):
+                reasons.append("brand_appears_in_domain")
+                tags.append("brand_appears")
 
-    is_suspicious = len(reasons) > 0
-
+    # Deduplicate and finalize
     def _dedup(seq):
         seen = set()
         out = []
@@ -377,6 +467,8 @@ def detect_suspicious_domain(
                 seen.add(s)
                 out.append(s)
         return out
+
+    is_suspicious = len(reasons) > 0
 
     return {
         "domain": domain_norm,
@@ -389,8 +481,6 @@ def detect_suspicious_domain(
 # -------------------------
 # Consistency check (integrates suspicious-domain detection)
 # -------------------------
-
-
 def check_domain_consistency(
     sender_email: Optional[str], links: List[str]
 ) -> Dict[str, Any]:
@@ -420,6 +510,7 @@ def check_domain_consistency(
         det = detect_suspicious_domain(link, sender_brand)
 
         if det.get("is_suspicious"):
+            # primary reason prioritized from detector
             reason_priority = det.get("reasons", [])
             primary_reason = (
                 reason_priority[0] if reason_priority else "suspicious_domain"
@@ -437,6 +528,7 @@ def check_domain_consistency(
             )
             continue
 
+        # brand mismatch where sender_brand exists but link_brand differs
         if sender_brand and link_brand and sender_brand != link_brand:
             mismatches.append(
                 {"link": link, "domain": link_domain, "reason": "brand_mismatch"}
@@ -451,6 +543,7 @@ def check_domain_consistency(
             )
             continue
 
+        # sender_brand exists but link has no brand -> suspicious in many cases
         if sender_brand and not link_brand:
             if is_shortener(link) or is_ip_url(link):
                 mismatches.append(
@@ -482,6 +575,7 @@ def check_domain_consistency(
                 )
                 continue
 
+        # link_brand exists but sender_brand unknown -> impersonation suspicion
         if link_brand and sender_brand is None:
             mismatches.append(
                 {"link": link, "domain": link_domain, "reason": "impersonation"}

@@ -32,13 +32,13 @@ const ScoreDisplay: React.FC<Props> = ({
   const l = clamp(linguistic ?? 0);
   const so = clamp(social ?? 0);
 
-  const label = s >= 70 ? "High" : s >= 30 ? "Medium" : s >= 5 ? "Low" : "Safe";
+  const label = s >= 75 ? "High" : s >= 45 ? "Medium" : s >= 15 ? "Low" : "Safe";
   const badgeClass =
-    s >= 70
+    s >= 75
       ? "badge-high"
-      : s >= 30
+      : s >= 45
       ? "badge-medium"
-      : s >= 5
+      : s >= 15
       ? "badge-low"
       : "badge-safe";
 

@@ -14,6 +14,7 @@ from app.utils import (
     SUSPICIOUS_TLDS,
     KNOWN_BLACKLIST,
     detect_suspicious_domain,
+    is_domain_whitelisted,
 )
 
 # ===========================================
@@ -28,7 +29,6 @@ DOMAIN_BLACKLIST_FILE = BASE_DIR / "domains.json"
 # Utilities
 # ===========================================
 def _read_lines_file(path: Path) -> Set[str]:
-
     if not path.exists():
         return set()
     try:
@@ -39,7 +39,6 @@ def _read_lines_file(path: Path) -> Set[str]:
 
 
 def _normalize_domain_entry(entry: Optional[str]) -> Optional[str]:
-
     if not entry:
         return None
     entry = entry.strip().lower()
@@ -55,7 +54,6 @@ def _normalize_domain_entry(entry: Optional[str]) -> Optional[str]:
 
 
 def load_domain_blacklist() -> Set[str]:
-
     result: Set[str] = set()
 
     # Start with KNOWN_BLACKLIST from utils (already normalized/lowercase)
@@ -101,7 +99,6 @@ def load_domain_blacklist() -> Set[str]:
 
 
 def _is_domain_in_blacklist(domain: Optional[str], blacklist: Set[str]) -> bool:
-
     if not domain:
         return False
     domain = domain.lower().lstrip("www.")
@@ -118,7 +115,6 @@ def _is_domain_in_blacklist(domain: Optional[str], blacklist: Set[str]) -> bool:
 # Datasets loader
 # ===========================================
 def _load_datasets() -> Tuple[Dict[str, int], Dict[str, List[str]]]:
-
     phrase_weights: Dict[str, int] = {}
     categories: Dict[str, List[str]] = {}
 
@@ -134,6 +130,8 @@ def _load_datasets() -> Tuple[Dict[str, int], Dict[str, List[str]]]:
     if not isinstance(data, dict):
         return phrase_weights, categories
 
+    # Expect structure:
+    # { "keyword_urgency": {"verify now": 50, ...}, "keyword_high": {...}, ... }
     for cat, payload in data.items():
         if not isinstance(payload, dict):
             continue
@@ -148,6 +146,7 @@ def _load_datasets() -> Tuple[Dict[str, int], Dict[str, List[str]]]:
                 continue
             if not phrase_norm:
                 continue
+            # keep the highest weight if duplicates exist
             prev = phrase_weights.get(phrase_norm)
             if prev is None or w > prev:
                 phrase_weights[phrase_norm] = w
@@ -175,24 +174,25 @@ def has_suspicious_tld(url: str) -> bool:
 
 
 def is_blacklisted_domain(url: str) -> bool:
-
     domain = get_domain(url)
     return _is_domain_in_blacklist(domain, BLACKLISTED_DOMAINS)
 
 
 def extract_links(text: str) -> List[str]:
-
     matches = [normalize_url(m.group(0)) for m in URL_REGEX.finditer(text or "")]
     return list(dict.fromkeys(matches))  # preserves order, removes duplicates
 
 
+# ===========================================
+# Suspicious link heuristics + safer whitelisting
+# ===========================================
 def flag_suspicious_links(links: List[str]) -> Set[str]:
 
     flagged = set()
     for link in links:
         l = normalize_url(link)
         try:
-            # Existing heuristics (conservative)
+            # Quick conservative heuristics
             if (
                 is_ip_url(l)
                 or is_plain_http(l)
@@ -205,20 +205,42 @@ def flag_suspicious_links(links: List[str]) -> Set[str]:
                 flagged.add(l)
                 continue
 
-            # New: run advanced domain detection from utils
+            # Advanced detection from utils
             det = detect_suspicious_domain(l)
             if det.get("is_suspicious"):
-                flagged.add(l)
-                continue
+                # If domain is whitelisted/trusted, only flag when critical tags present
+                domain = get_domain(l)
+                trusted = is_domain_whitelisted(domain)
+                tags = set([t.lower() for t in (det.get("tags") or [])])
+                reasons = set([r.lower() for r in (det.get("reasons") or [])])
+                critical_markers = {
+                    "blacklist",
+                    "ip",
+                    "ip_address",
+                    "shortener",
+                    "plain_http",
+                    "http",
+                }
+                if trusted:
+                    # If any critical marker appears, flag; otherwise skip to reduce false positives
+                    if tags & critical_markers or reasons & critical_markers:
+                        flagged.add(l)
+                    else:
+                        # skip flagging benign trusted domains that only 'mention' brand tokens
+                        continue
+                else:
+                    # non-trusted -> flag
+                    flagged.add(l)
+                    continue
 
         except Exception:
-            # If any helper fails for a link, flag it conservatively.
+            # conservative fallback
             flagged.add(l)
     return flagged
 
 
 # ===========================================
-# Phrase matching / scoring
+# Phrase matching / scoring (improved)
 # ===========================================
 _WORD_NORMALIZE_RE = re.compile(r"\s+|[\n\r]+")
 
@@ -229,8 +251,15 @@ def _normalize_text_for_matching(text: str) -> str:
     return _WORD_NORMALIZE_RE.sub(" ", text.lower()).strip()
 
 
-def get_matched_phrases(text: str) -> Set[str]:
+def _phrase_occurrences(text: str, phrase: str) -> int:
 
+    if not phrase:
+        return 0
+    norm = _normalize_text_for_matching(text)
+    return len(re.findall(re.escape(phrase), norm))
+
+
+def get_matched_phrases(text: str) -> Set[str]:
     lowered = _normalize_text_for_matching(text)
     matched: Set[str] = set()
     for phrase in PHRASES_SORTED:
@@ -240,8 +269,42 @@ def get_matched_phrases(text: str) -> Set[str]:
 
 
 def contextual_keyword_score(text: str) -> int:
+
+    if not text:
+        return 0
+
     matched = get_matched_phrases(text)
-    return sum(PHRASE_WEIGHTS.get(p, 0) for p in matched)
+    score = 0
+
+    # base sum with frequency boost
+    for phrase in matched:
+        base = PHRASE_WEIGHTS.get(phrase, 0)
+        occ = _phrase_occurrences(text, phrase)
+        # diminishing returns for repeats: +50% for second, +25% for third, etc.
+        freq_bonus = 0
+        if occ > 1:
+            freq_bonus = int(base * (0.5 + 0.25 * (occ - 2))) if occ > 1 else 0
+            # Cap frequency bonus to base * 2
+            freq_bonus = min(freq_bonus, base * 2)
+        score += base + freq_bonus
+
+    # category-based bonuses (urgency / high)
+    urgency_phrases = set(CATEGORIES.get("keyword_urgency", []))
+    high_phrases = set(CATEGORIES.get("keyword_high", []))
+    urgency_hits = len(urgency_phrases & matched)
+    high_hits = len(high_phrases & matched)
+    # urgency is more serious — add fixed bonus per matched urgency phrase
+    score += urgency_hits * 30
+    score += high_hits * 12
+
+    # PII request detection (if present, add bonus)
+    pii_hits = detect_pii_requests(text)
+    if pii_hits:
+        # each unique PII pattern adds weight
+        score += len(pii_hits) * 25
+
+    # Cap at a high ceiling; leave final clamping to caller
+    return int(min(score, 5000))
 
 
 def compute_nlp_score(text: str) -> Tuple[int, Set[str]]:
@@ -253,6 +316,33 @@ def compute_nlp_score(text: str) -> Tuple[int, Set[str]]:
 # Legacy alias
 def contains_phishing_keyword(text: str) -> Set[str]:
     return get_matched_phrases(text)
+
+
+# ===========================================
+# PII / Sensitive request detection (new)
+# ===========================================
+_PII_PATTERNS = {
+    "ssn": re.compile(r"(ssn|social security number|last 4 digits)", re.IGNORECASE),
+    "dob": re.compile(r"(date of birth|dob|\bborn\b)", re.IGNORECASE),
+    "password": re.compile(r"\bpassword\b", re.IGNORECASE),
+    "card": re.compile(r"(card number|credit card|ccv|cvv|card)\b", re.IGNORECASE),
+    "pin": re.compile(r"\b(pin|pin code)\b", re.IGNORECASE),
+    "account_number": re.compile(r"(account number|acct #|acct no)", re.IGNORECASE),
+}
+
+
+def detect_pii_requests(text: str) -> Set[str]:
+    """
+    Return a set of PII categories that the email appears to request.
+    Useful for boosting social/linguistic score when sensitive info is requested.
+    """
+    found = set()
+    if not text:
+        return found
+    for key, rx in _PII_PATTERNS.items():
+        if rx.search(text):
+            found.add(key)
+    return found
 
 
 # Expose module-level variables
