@@ -63,7 +63,6 @@ const EmailInput: React.FC<Props> = ({
     return () => window.removeEventListener("keydown", handleKey);
   }, [email, loading, onAnalyze]);
 
-  // Strict file validation: only accept .eml and .txt
   const isAllowedFile = (name: string) => {
     const allowed = [".eml", ".txt"];
     const lower = name.toLowerCase();
@@ -74,22 +73,18 @@ const EmailInput: React.FC<Props> = ({
     setFileError(null);
     const file = e.target.files?.[0];
 
-    // Clear if no file
     if (!file) {
       setFileName(null);
       return;
     }
 
-    // Size check
     if (file.size > MAX_FILE_BYTES) {
       setFileError("File too large (max 1 MB).");
       setFileName(null);
-      // clear native input so it can be re-selected later
       if (fileInputRef.current) fileInputRef.current.value = "";
       return;
     }
 
-    // Strict extension check
     if (!isAllowedFile(file.name)) {
       setFileError("Only .eml and .txt files are accepted.");
       setFileName(null);
@@ -98,7 +93,6 @@ const EmailInput: React.FC<Props> = ({
       return;
     }
 
-    // Passed validation — read file
     setFileError(null);
     setFileName(file.name);
 
@@ -106,7 +100,6 @@ const EmailInput: React.FC<Props> = ({
     reader.onload = (ev) => {
       const text = String(ev.target?.result || "");
       onFileLoaded(text);
-      // clear native input so same file can be reselected later
       if (fileInputRef.current) fileInputRef.current.value = "";
     };
     reader.onerror = () => {
@@ -121,6 +114,14 @@ const EmailInput: React.FC<Props> = ({
     setFileError(null);
     setFileName(null);
     setEmail(SAMPLE_EMAIL);
+  };
+
+  const handleClear = () => {
+    setEmail("");
+    setFileName(null);
+    setFileError(null);
+    if (fileInputRef.current) fileInputRef.current.value = "";
+    onClear();
   };
 
   return (
@@ -190,7 +191,7 @@ const EmailInput: React.FC<Props> = ({
         </button>
 
         <button
-          onClick={onClear}
+          onClick={handleClear}
           className="btn-secondary"
           title="Clear email input"
         >

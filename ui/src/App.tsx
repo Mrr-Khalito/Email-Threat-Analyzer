@@ -19,7 +19,7 @@ export type AnalysisResult = {
     url: string;
     domain: string;
     tags: string[];
-  }[]; // <-- object array, not string[]
+  }[];
   suspicious_words: string[];
   headers: { from?: string; replyTo?: string; subject?: string };
   suggestions: string[];
@@ -31,7 +31,6 @@ function App() {
   const [loading, setLoading] = useState<boolean>(false);
   const [result, setResult] = useState<AnalysisResult | null>(null);
 
-  // Links come from backend analysis
   const allLinks = result?.suspicious_links ?? [];
 
   /** Call backend API to analyze email */
@@ -45,7 +44,7 @@ function App() {
       const res = await fetch("/api/analyze", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email_text: email }), // ✅ corrected key
+        body: JSON.stringify({ email_text: email }),
       });
 
       if (!res.ok) {
@@ -71,7 +70,6 @@ function App() {
     setEmail(text);
   };
 
-  /** Download JSON of analysis result with timestamp */
   const onDownload = () => {
     if (!result) return;
 
