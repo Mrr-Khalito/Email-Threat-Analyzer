@@ -42,23 +42,3 @@ AI/NLP:
 i)DistilBERT for phishing detection
 ii)Keyword-based heuristics
 iii)URL analysis & domain intelligence
-
-✅ Recommended Approach: 
-i)Weighted
-ii)Contextual Keyword Scoring + Phrase 
-iii)Pattern Detection
-
-✅ Suggestions for Improvement:
-i)Include domain/brand context:Your analyzer could detect company‑portal.example vs hr-payroll@company‑portal.example and match with known brands to flag more confidently.
-ii)Tweak social score weighting:DHL shows 30 (medium) for social; you might want a stricter threshold for emails that invoke urgent action even if technical risk = 0.
-iii)Consider common phishing templates:Your test emails contain invoice, account verification, delivery update—these should trigger slightly higher social risk weighting.
-iv)Optional: link domain check:Even if the URL is example.com, for future real datasets, check if the domain matches the sender’s expected domain.
-
-✅
-| Improvement                              | Files to Update                           |
-| ---------------------------------------- | ----------------------------------------- |
-| Brand/Domain Context Matching            | `nlp_rules.py`, `utils.py`                |
-| Weighted Social Engineering Score Tweaks | `nlp_rules.py`, `phishing_keywords.txt`   |
-| Template Pattern Detection               | `nlp_rules.py`, `phishing_keywords.txt`   |
-| Link Domain Consistency Check            | `utils.py`, `analyzer.py`, `nlp_rules.py` |
-
