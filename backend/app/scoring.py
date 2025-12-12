@@ -1,6 +1,7 @@
 # app/scoring.py
 import re
 from typing import List, Dict, Optional, Set, Tuple, Any
+from pathlib import Path
 
 from app.nlp_rules import (
     compute_nlp_score,
@@ -79,6 +80,41 @@ LINGUISTIC_MAX = 40
 # NLP raw scaling cap
 NLP_RAW_MAX = 1000.0
 
+
+# -------------------------
+# Attachment-related constants (must mirror analyzer heuristics)
+# -------------------------
+HIGH_RISK_EXTENSIONS = {
+    "exe",
+    "dll",
+    "scr",
+    "bat",
+    "cmd",
+    "vbs",
+    "js",
+    "ps1",
+    "apk",
+    "msi",
+    "reg",
+    "jar",
+}
+
+MACRO_ENABLED_EXTS = {"docm", "xlsm", "pptm"}
+ARCHIVE_EXTS = {"zip", "rar", "7z", "iso", "tar", "gz", "tgz"}
+
+SUSPICIOUS_FILENAME_KEYWORDS = {
+    "password",
+    "invoice",
+    "payment",
+    "urgent",
+    "receipt",
+    "statement",
+    "bank",
+    "verification",
+    "tax",
+    "payroll",
+    "payslip",
+}
 
 # -------------------------
 # Helpers
@@ -197,51 +233,121 @@ def compute_technical_score(
 
 
 # -------------------------
-# Attachment scoring helper
+# Attachment scoring helper (enhanced to use analyzer metadata)
 # -------------------------
 
 
-def compute_attachment_score(attachments: Optional[List[str]]) -> int:
+def compute_attachment_score(attachments: Optional[List[Any]]) -> int:
+    """
+    Calculate an attachment risk score (0-100) based on metadata produced by
+    analyzer.extract_attachments_from_text. The function is defensive and also
+    accepts the older format (list of filenames).
 
+    Heuristics implemented (aligned with your design notes):
+      - High-risk extensions (exe, dll, scr, ps1, etc.) -> HIGH
+      - Double-extensions where last is executable -> HIGH
+      - Macro-enabled Office (.docm, .xlsm, .pptm) -> HIGH
+      - Archives (zip/rar/7z/iso) -> MEDIUM; if archive filename contains suspicious keywords -> raise
+      - Suspicious filename keywords (invoice, payment, password, bank, etc.) -> +10
+      - Size anomalies (<10KB or >10MB) -> +5 (but relaxed for known small, benign types like .asc/.pem)
+
+    Returns 0-100 integer score.
+    """
     if not attachments:
         return 0
-    ext_weights = {
-        ".exe": 60,
-        ".js": 50,
-        ".scr": 50,
-        ".bat": 50,
-        ".cmd": 50,
-        ".zip": 30,
-        ".jar": 35,
-        ".docm": 35,
-        ".docx": 20,
-        ".doc": 20,
-        ".xls": 20,
-        ".xlsx": 20,
-        ".pdf": 12,
-        ".txt": 20,  # treat unexpected text files as suspicious
-        ".rtf": 12,
-    }
-    total = 0
-    count = 0
-    for name in attachments:
-        if not name:
-            continue
-        ln = name.lower()
-        matched = False
-        for ext, w in ext_weights.items():
-            if ln.endswith(ext):
-                total += w
-                matched = True
-                break
-        if not matched:
-            total += 12  # unknown attachments are moderately suspicious
-        count += 1
 
-    if count == 0:
+    # Treat some small file extensions as benign (public keys, certs, signatures)
+    SAFE_SMALL_EXTS = {"asc", "pem", "pub", "sig", "crt", "cer"}
+
+    per_att_scores: List[int] = []
+
+    for att in attachments:
+        # Normalize structure
+        if isinstance(att, dict):
+            filename = att.get("filename") or ""
+            file_ext = (att.get("file_ext") or "").lstrip(".")
+            is_double = bool(att.get("is_double_extension"))
+            is_archive = bool(att.get("is_archive"))
+            is_macro = bool(att.get("is_macro_enabled"))
+            suspicious_keywords = att.get("suspicious_keywords") or []
+            archive_suspicious = bool(att.get("archive_suspicious_keyword"))
+            size_anomaly = bool(att.get("size_anomaly"))
+            size_bytes = att.get("size_bytes")
+        else:
+            # legacy: string filename
+            filename = str(att)
+            file_ext = Path(filename).suffix.lstrip(".")
+            is_double = False
+            is_archive = file_ext in ARCHIVE_EXTS
+            is_macro = file_ext in MACRO_ENABLED_EXTS
+            filename_lower = filename.lower()
+            suspicious_keywords = [
+                kw for kw in SUSPICIOUS_FILENAME_KEYWORDS if kw in filename_lower
+            ]
+            archive_suspicious = is_archive and any(
+                kw in filename_lower for kw in SUSPICIOUS_FILENAME_KEYWORDS
+            )
+            size_anomaly = False
+            size_bytes = None
+
+        base_score = 0
+
+        # High-risk extensions
+        if file_ext in HIGH_RISK_EXTENSIONS:
+            base_score = max(base_score, 85)
+
+        # Double extension where trailing ext is executable
+        if is_double:
+            base_score = max(base_score, 90)
+
+        # Macro-enabled Office files
+        if is_macro:
+            base_score = max(base_score, 88)
+
+        # Archives
+        if is_archive:
+            # archives are medium risk by default
+            base_score = max(base_score, 40)
+            if archive_suspicious:
+                base_score = max(base_score, 65)
+
+        # Suspicious filename keywords
+        # additive small bump (one-time +10)
+        if suspicious_keywords:
+            base_score = min(100, base_score + 10)
+
+        # Size anomaly small bump — but relax for known safe small types
+        if size_anomaly:
+            if file_ext in SAFE_SMALL_EXTS:
+                # don't penalize tiny key/cert files
+                pass
+            else:
+                base_score = min(100, base_score + 5)
+
+        # If nothing triggered, give a low baseline to benign common files
+        if base_score == 0:
+            # e.g., common benign: pdf, docx, images -> low
+            if file_ext in ("pdf", "docx", "doc", "txt", "jpg", "jpeg", "png"):
+                base_score = 8
+            elif file_ext in SAFE_SMALL_EXTS:
+                # public keys / certs are benign but should be visible — very low score
+                base_score = 3
+            else:
+                base_score = 12
+
+        per_att_scores.append(min(100, int(round(base_score))))
+
+    # Combine: use max of attachments (if any very dangerous) but also factor average
+    if not per_att_scores:
         return 0
-    avg = total / count
-    return clamp_score(avg)
+
+    avg = sum(per_att_scores) / len(per_att_scores)
+    mx = max(per_att_scores)
+
+    # If any attachment is extremely dangerous push the average up
+    combined = (avg * 0.6) + (mx * 0.4)
+
+    return clamp_score(combined)
 
 
 # -------------------------

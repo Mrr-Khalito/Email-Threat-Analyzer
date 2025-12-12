@@ -19,6 +19,80 @@ from app.utils import (
     get_domain_from_email,
 )
 
+# ------------------
+# Attachment heuristics
+# ------------------
+HIGH_RISK_EXTENSIONS = {
+    "exe",
+    "dll",
+    "scr",
+    "bat",
+    "cmd",
+    "vbs",
+    "js",
+    "ps1",
+    "apk",
+    "msi",
+    "reg",
+    "jar",
+}
+
+MACRO_ENABLED_EXTS = {"docm", "xlsm", "pptm"}
+ARCHIVE_EXTS = {"zip", "rar", "7z", "iso", "tar", "gz", "tgz"}
+
+SUSPICIOUS_FILENAME_KEYWORDS = {
+    "password",
+    "invoice",
+    "payment",
+    "urgent",
+    "receipt",
+    "statement",
+    "bank",
+    "verification",
+    "tax",
+    "payroll",
+    "payslip",
+}
+
+# thresholds
+SMALL_FILE_BYTES = 10 * 1024  # 10 KB
+LARGE_FILE_BYTES = 10 * 1024 * 1024  # 10 MB
+
+
+def _parse_size_to_bytes(size_str: str) -> Optional[int]:
+    """Parse human-readable sizes like '12 KB', '1.2MB', '1024 bytes' to bytes.
+    Returns None if it cannot parse.
+    """
+    if not size_str:
+        return None
+    s = size_str.strip().lower()
+    m = re.match(
+        r"^(?P<num>[0-9]+(?:\.[0-9]+)?)\s*(?P<unit>b|bytes|kb|k|mb|m|gb|g)?$", s
+    )
+    if not m:
+        return None
+    num = float(m.group("num"))
+    unit = m.group("unit") or "b"
+    if unit in ("b", "bytes"):
+        mul = 1
+    elif unit in ("kb", "k"):
+        mul = 1024
+    elif unit in ("mb", "m"):
+        mul = 1024 * 1024
+    elif unit in ("gb", "g"):
+        mul = 1024 * 1024 * 1024
+    else:
+        mul = 1
+    return int(num * mul)
+
+
+def _normalize_filename(fn: str) -> str:
+    return re.sub(r"[^a-z0-9._-]", "", fn.lower())
+
+
+def _is_executable_ext(ext: str) -> bool:
+    return ext in HIGH_RISK_EXTENSIONS
+
 
 # ============================================================
 # MAIN ANALYSIS FUNCTION
@@ -30,33 +104,31 @@ def analyze_email(email_text: str) -> Dict:
     # Extract all links
     all_links = extract_links(email_text)
 
-    # Extract attachment filenames if present (simple, best-effort)
+    # Extract attachments with metadata
     attachments = extract_attachments_from_text(email_text)
 
-    # Compute individual & composite risk scores (this also runs domain checks & advanced detection)
+    # Compute individual & composite risk scores
     sender_email = headers.get("from")
     scores = compute_composite_score(
         email_text, all_links, sender_email=sender_email, attachments=attachments
     )
     composite_score = scores.get("composite", 0)
 
-    # Final flagged links (scoring returns unified flagged_links)
+    # Final flagged links
     flagged_links_list: List[str] = scores.get("flagged_links", []) or []
     flagged_links_set: Set[str] = set(flagged_links_list)
 
-    # Domain check / sender brand info (from scoring/check_domain_consistency)
+    # Domain check / sender brand info
     domain_check = scores.get("domain_check", {}) or {}
     sender_brand = domain_check.get("sender_brand")
-
-    # Fallback: if sender_brand is still None, try to infer from sender email domain
     if not sender_brand:
         sender_domain = get_domain_from_email(sender_email)
         sender_brand = get_brand_for_domain(sender_domain)
 
-    # Enrich flagged links for frontend (use sender_brand for better homograph detection)
+    # Enrich flagged links
     enriched_links = enrich_links(list(flagged_links_set), sender_brand=sender_brand)
 
-    # Compute per-link risk breakdown (link_risks)
+    # Compute per-link risk breakdown
     link_risks = compute_link_risks(enriched_links, domain_check)
 
     # Determine risk label
@@ -69,7 +141,7 @@ def analyze_email(email_text: str) -> Dict:
     else:
         risk_label = "Safe"
 
-    # Generate actionable suggestions (limited to at most 5)
+    # Generate suggestions
     suggestions = generate_suggestions(
         risk_label=risk_label,
         headers=headers,
@@ -103,7 +175,6 @@ def analyze_email(email_text: str) -> Dict:
 # HEADER EXTRACTION
 # ============================================================
 def extract_email_headers(email_text: str) -> Dict[str, Optional[str]]:
-    """Extract basic email headers: From and Reply-To and Subject."""
     from_match = re.search(r"^From:\s*(.+)$", email_text, re.MULTILINE | re.IGNORECASE)
     reply_match = re.search(
         r"^Reply-To:\s*(.+)$", email_text, re.MULTILINE | re.IGNORECASE
@@ -117,44 +188,195 @@ def extract_email_headers(email_text: str) -> Dict[str, Optional[str]]:
         "subject": subject_match.group(1).strip() if subject_match else None,
     }
 
-
 # ============================================================
-# ATTACHMENT EXTRACTION (small helper)
+# ATTACHMENT EXTRACTION (MIME-aware + fallback)
 # ============================================================
-def extract_attachments_from_text(email_text: str) -> Optional[List[str]]:
-
+def extract_attachments_from_text(email_text: str) -> Optional[List[Dict[str, Any]]]:
     if not email_text:
         return None
-    # Search for common patterns (case-insensitive)
-    m = re.search(
-        r"^Attachment(?:s)?:\s*(.+)$", email_text, re.MULTILINE | re.IGNORECASE
-    )
-    if not m:
-        return None
-    raw = m.group(1).strip()
-    # Split by comma/semicolon and strip parentheses/notes
-    parts = re.split(r"[;,]", raw)
-    cleaned = []
-    for p in parts:
-        # remove surrounding parentheses and notes like "(do not open unexpected attachments)"
-        p = re.sub(r"\(.*?\)", "", p).strip()
-        if p:
-            cleaned.append(p)
-    return cleaned if cleaned else None
 
+    attachments: List[Dict[str, Any]] = []
+
+    # --- Try robust MIME parsing first ---
+    try:
+        from email import message_from_string
+        from email.policy import default as default_policy
+
+        msg = message_from_string(email_text, policy=default_policy)
+
+        for part in msg.walk():
+            # skip multipart containers
+            if part.is_multipart():
+                continue
+
+            filename = part.get_filename()
+            content_disposition = part.get_content_disposition()  # 'attachment', 'inline', or None
+
+            # treat as attachment when Content-Disposition says attachment or a filename is present
+            if not filename and content_disposition != "attachment":
+                continue
+
+            # get decoded payload bytes (works for base64, quoted-printable, etc.)
+            try:
+                payload_bytes = part.get_payload(decode=True) or b""
+            except Exception:
+                payload_bytes = b""
+
+            size_bytes = len(payload_bytes) if payload_bytes is not None else None
+            size_label = None
+            if size_bytes is not None:
+                # human friendly label
+                if size_bytes >= 1024 * 1024:
+                    size_label = f"{round(size_bytes / (1024 * 1024), 2)} MB"
+                elif size_bytes >= 1024:
+                    size_label = f"{round(size_bytes / 1024, 2)} KB"
+                else:
+                    size_label = f"{size_bytes} bytes"
+
+            filename = filename or ""
+            norm = _normalize_filename(filename)
+            exts = [e for e in norm.split(".") if e]
+            file_ext = exts[-1] if exts else "unknown"
+
+            is_archive = file_ext in ARCHIVE_EXTS
+            is_macro_enabled = file_ext in MACRO_ENABLED_EXTS
+            is_double_extension = False
+            double_inner = None
+            if len(exts) >= 2:
+                if _is_executable_ext(file_ext):
+                    is_double_extension = True
+                    double_inner = exts[-2]
+
+            filename_lower = filename.lower()
+            suspicious_keywords = [kw for kw in SUSPICIOUS_FILENAME_KEYWORDS if kw in filename_lower]
+
+            archive_suspicious_keyword = False
+            if is_archive:
+                for kw in SUSPICIOUS_FILENAME_KEYWORDS:
+                    if kw in filename_lower:
+                        archive_suspicious_keyword = True
+                        break
+
+            size_anomaly = False
+            if size_bytes is not None:
+                if size_bytes < SMALL_FILE_BYTES or size_bytes > LARGE_FILE_BYTES:
+                    size_anomaly = True
+
+            attachments.append(
+                {
+                    "filename": filename,
+                    "content_type": part.get_content_type(),
+                    "normalized": norm,
+                    "extensions": exts,
+                    "file_ext": file_ext,
+                    "is_double_extension": is_double_extension,
+                    "double_inner": double_inner,
+                    "is_archive": is_archive,
+                    "is_macro_enabled": is_macro_enabled,
+                    "suspicious_keywords": suspicious_keywords,
+                    "archive_suspicious_keyword": archive_suspicious_keyword,
+                    "size_bytes": size_bytes,
+                    "size_label": size_label,
+                    "size_anomaly": size_anomaly,
+                    "content_disposition": content_disposition,
+                }
+            )
+    except Exception:
+        # If MIME parsing fails, we'll fall back to header-based parsing below
+        attachments = []
+
+    # --- Fallback: legacy "Attachments:" header-style parsing ---
+    if not attachments:
+        m = re.search(r"^Attachment(?:s)?:\s*(.+)$", email_text, re.MULTILINE | re.IGNORECASE)
+        if m:
+            raw = m.group(1).strip()
+
+            # split on commas or semicolons but keep contents inside quotes together
+            parts = re.split(r"[,;]\s*(?=(?:[^\\\"]*\"[^\\\"]*\")*[^\\\"]*$)", raw)
+
+            for part in parts:
+                part = part.strip().strip('"')
+                if not part:
+                    continue
+
+                # try to extract a size in parentheses/brackets or after a dash
+                size_bytes: Optional[int] = None
+                size_label: Optional[str] = None
+                size_m = re.search(r"(?:\(|\[|-)\s*([0-9]+(?:\.[0-9]+)?\s*(?:b|bytes|kb|k|mb|m|gb|g))\s*(?:\)|\]|$)", part, re.IGNORECASE)
+                if size_m:
+                    size_label = size_m.group(1)
+                    size_bytes = _parse_size_to_bytes(size_label)
+                    # remove the size part from filename text
+                    part = re.sub(r"(?:\(|\[|-)\s*[0-9]+(?:\.[0-9]+)?\s*(?:b|bytes|kb|k|mb|m|gb|g)\s*(?:\)|\]|$)", "", part, flags=re.IGNORECASE).strip()
+                else:
+                    size_m2 = re.search(r"\b([0-9]+(?:\.[0-9]+)?\s*(?:b|bytes|kb|k|mb|m|gb|g))\b", part, re.IGNORECASE)
+                    if size_m2:
+                        size_label = size_m2.group(1)
+                        size_bytes = _parse_size_to_bytes(size_label)
+                        part = re.sub(re.escape(size_m2.group(1)), "", part).replace("-", " ").strip()
+
+                filename = part.strip()
+                if not filename:
+                    continue
+
+                norm = _normalize_filename(filename)
+                exts = [e for e in norm.split(".") if e]
+                file_ext = exts[-1] if exts else "unknown"
+
+                is_archive = file_ext in ARCHIVE_EXTS
+                is_macro_enabled = file_ext in MACRO_ENABLED_EXTS
+                is_double_extension = False
+                double_inner = None
+                if len(exts) >= 2:
+                    if _is_executable_ext(file_ext):
+                        is_double_extension = True
+                        double_inner = exts[-2]
+
+                filename_lower = filename.lower()
+                suspicious_keywords = [kw for kw in SUSPICIOUS_FILENAME_KEYWORDS if kw in filename_lower]
+
+                archive_suspicious_keyword = False
+                if is_archive:
+                    for kw in SUSPICIOUS_FILENAME_KEYWORDS:
+                        if kw in filename_lower:
+                            archive_suspicious_keyword = True
+                            break
+
+                size_anomaly = False
+                if size_bytes is not None:
+                    if size_bytes < SMALL_FILE_BYTES or size_bytes > LARGE_FILE_BYTES:
+                        size_anomaly = True
+
+                attachments.append(
+                    {
+                        "filename": filename,
+                        "normalized": norm,
+                        "extensions": exts,
+                        "file_ext": file_ext,
+                        "is_double_extension": is_double_extension,
+                        "double_inner": double_inner,
+                        "is_archive": is_archive,
+                        "is_macro_enabled": is_macro_enabled,
+                        "suspicious_keywords": suspicious_keywords,
+                        "archive_suspicious_keyword": archive_suspicious_keyword,
+                        "size_bytes": size_bytes,
+                        "size_label": size_label,
+                        "size_anomaly": size_anomaly,
+                    }
+                )
+
+    return attachments if attachments else None
 
 # ============================================================
 # LINK ENRICHMENT
 # ============================================================
 def enrich_links(links: List[str], sender_brand: Optional[str] = None) -> List[Dict]:
-
     enriched = []
     for url in links:
         domain = get_domain(url)
         tags = ["flagged"]
         reasons: List[str] = []
 
-        # Basic heuristics (keep these for quick display)
         if is_plain_http(url):
             tags.append("http")
             reasons.append("plain_http")
@@ -171,12 +393,10 @@ def enrich_links(links: List[str], sender_brand: Optional[str] = None) -> List[D
             tags.append("blacklisted")
             reasons.append("blacklisted")
 
-        # Advanced detection: homograph, impersonation, dashy patterns, suspicious keywords
         try:
             det = detect_suspicious_domain(url, sender_brand)
             det_tags = det.get("tags", []) or []
             det_reasons = det.get("reasons", []) or []
-            # Merge
             for t in det_tags:
                 if t not in tags:
                     tags.append(t)
@@ -184,7 +404,6 @@ def enrich_links(links: List[str], sender_brand: Optional[str] = None) -> List[D
                 if r not in reasons:
                     reasons.append(r)
         except Exception:
-            # If detection fails, keep at least the basic tags we found
             pass
 
         enriched.append(
@@ -199,10 +418,8 @@ def enrich_links(links: List[str], sender_brand: Optional[str] = None) -> List[D
 def compute_link_risks(
     enriched_links: List[Dict], domain_check: Dict = None
 ) -> List[Dict]:
-
     domain_check = domain_check or {}
     mismatches = domain_check.get("mismatches", [])
-    # Build quick lookup of mismatch reasons per link (if any)
     mismatch_map: Dict[str, List[str]] = {}
     for mm in mismatches:
         link = mm.get("link")
@@ -218,13 +435,11 @@ def compute_link_risks(
         tags = [str(t).lower() for t in (entry.get("tags") or [])]
         reasons = [str(r).lower() for r in (entry.get("reasons") or [])]
 
-        # incorporate mismatch reasons if present
         extra_mismatch_reasons = mismatch_map.get(url, [])
         for r in extra_mismatch_reasons:
             if r.lower() not in reasons:
                 reasons.append(r.lower())
 
-        # dedupe
         seen = set()
         normalized_tags = []
         for t in tags:
@@ -238,7 +453,6 @@ def compute_link_risks(
                 seen.add(r)
                 normalized_reasons.append(r)
 
-        # compute weight sum (unique tags+reasons)
         total = 0
         for t in normalized_tags + normalized_reasons:
             w = TAG_WEIGHTS.get(t)
@@ -257,7 +471,6 @@ def compute_link_risks(
             }
         )
 
-    # sort descending by risk_score so most dangerous links are first
     results.sort(key=lambda x: x["risk_score"], reverse=True)
     return results
 
