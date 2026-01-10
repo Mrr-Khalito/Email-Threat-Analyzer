@@ -32,7 +32,7 @@ phishing-analyzer/
 ├── README.md
 └── .gitignore
 
-🧠 AI Model:DistilBERT:
+🧠 AI Model:DistilBERT:Distilbert-base-uncased
 i)Detects phishing intent from text
 ii)Classifies email content as benign or malicious
 iii)Extracts semantic meaning (not just keywords)
