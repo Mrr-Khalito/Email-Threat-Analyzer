@@ -345,7 +345,8 @@
   }
 
   .score-label {
-    font-size: clamp(0.8rem, 1.1vw, 0.9rem);
+    font-size: clamp(1rem, 1.5vw, 1.125rem);
+    font-weight: 800;
     color: hsl(var(--muted-foreground));
   }
 
@@ -414,8 +415,8 @@
   }
 
   .recommendations-header {
-    font-size: 0.875rem;
-    font-weight: 600;
+    font-size: 1.125rem;
+    font-weight: 800;
     margin-bottom: 0.5rem;
   }
 
@@ -451,10 +452,18 @@
   }
 
   .slinks-title {
-    font-size: 0.875rem;
-    font-weight: 600;
+    font-size: 1.125rem;
+    font-weight: 800;
     margin-bottom: 0.5rem;
   }
+
+  .slinks-header {
+  display: flex;                 
+  justify-content: space-between; 
+  align-items: center;            
+  margin-bottom: 0.5rem;          
+}
+
 
   .slinks-empty {
     color: hsl(var(--muted-foreground));
@@ -571,6 +580,21 @@
     background-color: hsl(var(--card));
     color: hsl(var(--card-foreground));
     transition: transform 120ms ease;
+  }
+
+  .slinks-toggle-btn{
+    font-size: 0.75rem;
+    padding: 0.25rem 0.5rem;
+    border-radius: 0.375rem;
+    border: 1px solid hsl(var(--border));
+    background-color: hsl(var(--card));
+    color: hsl(var(--card-foreground));
+    transition: transform 120ms ease;
+  }
+
+  .slinks-toggle-btn:hover {
+    transform: translateY(-1px);
+    cursor: pointer;
   }
 
   .slinks-action-btn:hover {

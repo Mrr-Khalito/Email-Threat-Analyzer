@@ -30,6 +30,7 @@ function App() {
   const [email, setEmail] = useState<string>("");
   const [loading, setLoading] = useState<boolean>(false);
   const [result, setResult] = useState<AnalysisResult | null>(null);
+  const [resetLinksToggle, setResetLinksToggle] = useState(false);
 
   const allLinks = result?.suspicious_links ?? [];
 
@@ -64,6 +65,7 @@ function App() {
   const onClear = () => {
     setEmail("");
     setResult(null);
+    setResetLinksToggle(prev => !prev);
   };
 
   const onFileLoaded = (text: string) => {
@@ -134,7 +136,7 @@ function App() {
         </section>
 
         <section className="component-section">
-          <SuspiciousLinks links={allLinks} />
+          <SuspiciousLinks links={allLinks} resetToggle={resetLinksToggle} />
         </section>
       </main>
     </ThemeProvider>

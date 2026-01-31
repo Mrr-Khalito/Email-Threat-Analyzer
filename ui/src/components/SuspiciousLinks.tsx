@@ -8,6 +8,7 @@ type LinkItem = {
 
 type Props = {
   links: LinkItem[];
+  resetToggle?: boolean;
 };
 
 function safeOpenInNewTab(url: string) {
@@ -15,13 +16,19 @@ function safeOpenInNewTab(url: string) {
   window.open(url, "_blank", "noopener,noreferrer");
 }
 
-export default function SuspiciousLinks({ links }: Props) {
+export default function SuspiciousLinks({ links, resetToggle }: Props) {
   const [inspectOpen, setInspectOpen] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [selected, setSelected] = useState<LinkItem | null>(null);
   const [copyFeedback, setCopyFeedback] = useState<string | null>(null);
+  
+  const [listVisible, setListVisible] = useState(false);
 
   const modalRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (resetToggle) setListVisible(false);
+  }, [resetToggle]);
 
   // Close modals with Escape
   useEffect(() => {
@@ -74,8 +81,7 @@ export default function SuspiciousLinks({ links }: Props) {
       setConfirmOpen(true);
       return;
     }
-    // If not flagged, let the anchor behave normally (or open safely)
-    // We prefer to open in new tab safely:
+    // If not flagged, prefer to open in a new tab safely:
     e.preventDefault();
     safeOpenInNewTab(link.url);
   };
@@ -123,97 +129,129 @@ export default function SuspiciousLinks({ links }: Props) {
     }
   };
 
+  // Toggle the whole links area (header button)
+  const toggleListVisibility = () => {
+    setListVisible((v) => !v);
+  };
+
+  const listId = "slinks-list";
+
+  // When visible -> render all links
+  const visibleLinks = listVisible ? links : [];
+
   return (
     <section className="slinks-container" aria-labelledby="slinks-heading">
-      <h3 id="slinks-heading" className="slinks-title">
-        Suspicious links
-      </h3>
+      <div className="slinks-header">
+        <h3 id="slinks-heading" className="slinks-title">
+          Suspicious links
+        </h3>
 
+        {/* Header-side Expand/Collapse button (on the right) */}
+        {links && links.length > 0 && (
+          <button
+            type="button"
+            className="slinks-toggle-btn"
+            onClick={toggleListVisibility}
+            aria-expanded={listVisible}
+            aria-controls={listId}
+            title={listVisible ? "Collapse links" : "Expand links"}
+          >
+            {listVisible ? "Collapse" : "Expand"}
+          </button>
+        )}
+      </div>
+
+      {/* No links at all */}
       {!links || links.length === 0 ? (
         <div className="slinks-empty" role="status" aria-live="polite">
           No links found in the email.
         </div>
       ) : (
-        <ul className="slinks-list" role="list">
-          {links.map((link, i) => {
-            const isFlagged = link.tags.includes("flagged");
-            return (
-              <li key={i} className="slinks-item">
-                <div className="slinks-main">
-                  {/* Keep href so right-click "Open in new tab" still works.
-                      We intercept left-click for flagged links. */}
-                  <a
-                    className={`slinks-link ${
-                      isFlagged ? "suspicious" : "safe"
-                    }`}
-                    href={link.url}
-                    target="_blank"
-                    rel="noopener noreferrer nofollow"
-                    title={link.url}
-                    onClick={(e) => handleOpenClick(e, link)}
-                  >
-                    {link.url}
-                  </a>
-
-                  <div className="slinks-meta">
-                    <span className="slinks-domain" title={link.domain}>
-                      {link.domain}
-                    </span>
-                    {link.tags.map((t) => (
-                      <span
-                        key={t}
-                        className={`slinks-tag slinks-tag-${t.toLowerCase()}`}
-                        aria-hidden
+        // When listVisible is false we intentionally render nothing (user requested control)
+        <>
+          {listVisible && (
+            <ul id={listId} className="slinks-list" role="list">
+              {visibleLinks.map((link, i) => {
+                const isFlagged = link.tags.includes("flagged");
+                return (
+                  <li key={i} className="slinks-item">
+                    <div className="slinks-main">
+                      {/* Keep href so right-click "Open in new tab" still works.
+                          We intercept left-click for flagged links. */}
+                      <a
+                        className={`slinks-link ${
+                          isFlagged ? "suspicious" : "safe"
+                        }`}
+                        href={link.url}
+                        target="_blank"
+                        rel="noopener noreferrer nofollow"
+                        title={link.url}
+                        onClick={(e) => handleOpenClick(e, link)}
                       >
-                        {t}
-                      </span>
-                    ))}
-                  </div>
-                </div>
+                        {link.url}
+                      </a>
 
-                <div
-                  className="slinks-actions"
-                  role="group"
-                  aria-label={`Actions for ${link.url}`}
-                >
-                  <button
-                    type="button"
-                    className="slinks-action-btn"
-                    onClick={(e) => handleOpenClick(e as any, link)}
-                    aria-label={`Open ${link.url}`}
-                    title={
-                      isFlagged
-                        ? "Open (requires confirmation)"
-                        : "Open link in new tab"
-                    }
-                  >
-                    Open
-                  </button>
+                      <div className="slinks-meta">
+                        <span className="slinks-domain" title={link.domain}>
+                          {link.domain}
+                        </span>
+                        {link.tags.map((t) => (
+                          <span
+                            key={t}
+                            className={`slinks-tag slinks-tag-${t.toLowerCase()}`}
+                            aria-hidden
+                          >
+                            {t}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
 
-                  <button
-                    type="button"
-                    className="slinks-action-btn"
-                    onClick={() => handleCopy(link.url)}
-                    aria-label={`Copy ${link.url}`}
-                    title="Copy link to clipboard"
-                  >
-                    {copyFeedback ? copyFeedback : "Copy"}
-                  </button>
+                    <div
+                      className="slinks-actions"
+                      role="group"
+                      aria-label={`Actions for ${link.url}`}
+                    >
+                      <button
+                        type="button"
+                        className="slinks-action-btn"
+                        onClick={(e) => handleOpenClick(e as any, link)}
+                        aria-label={`Open ${link.url}`}
+                        title={
+                          isFlagged
+                            ? "Open (requires confirmation)"
+                            : "Open link in new tab"
+                        }
+                      >
+                        Open
+                      </button>
 
-                  <button
-                    type="button"
-                    className="slinks-action-btn"
-                    onClick={() => handleInspectClick(link)}
-                    aria-label={`Inspect ${link.url}`}
-                    title="Inspect link details"
-                  >
-                    Inspect
-                  </button>
-                </div>
-              </li>
-            );
-          })}
-        </ul>
+                      <button
+                        type="button"
+                        className="slinks-action-btn"
+                        onClick={() => handleCopy(link.url)}
+                        aria-label={`Copy ${link.url}`}
+                        title="Copy link to clipboard"
+                      >
+                        {copyFeedback ? copyFeedback : "Copy"}
+                      </button>
+
+                      <button
+                        type="button"
+                        className="slinks-action-btn"
+                        onClick={() => handleInspectClick(link)}
+                        aria-label={`Inspect ${link.url}`}
+                        title="Inspect link details"
+                      >
+                        Inspect
+                      </button>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </>
       )}
 
       {/* -------- INSPECT MODAL (shows details, never navigates) -------- */}
