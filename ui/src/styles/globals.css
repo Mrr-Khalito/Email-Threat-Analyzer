@@ -458,11 +458,11 @@
   }
 
   .slinks-header {
-  display: flex;                 
-  justify-content: space-between; 
-  align-items: center;            
-  margin-bottom: 0.5rem;          
-}
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 0.5rem;
+  }
 
 
   .slinks-empty {
@@ -582,7 +582,7 @@
     transition: transform 120ms ease;
   }
 
-  .slinks-toggle-btn{
+  .slinks-toggle-btn {
     font-size: 0.75rem;
     padding: 0.25rem 0.5rem;
     border-radius: 0.375rem;

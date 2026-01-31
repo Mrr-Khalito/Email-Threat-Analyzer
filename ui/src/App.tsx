@@ -65,7 +65,7 @@ function App() {
   const onClear = () => {
     setEmail("");
     setResult(null);
-    setResetLinksToggle(prev => !prev);
+    setResetLinksToggle((prev) => !prev);
   };
 
   const onFileLoaded = (text: string) => {

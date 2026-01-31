@@ -21,7 +21,7 @@ export default function SuspiciousLinks({ links, resetToggle }: Props) {
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [selected, setSelected] = useState<LinkItem | null>(null);
   const [copyFeedback, setCopyFeedback] = useState<string | null>(null);
-  
+
   const [listVisible, setListVisible] = useState(false);
 
   const modalRef = useRef<HTMLDivElement | null>(null);
