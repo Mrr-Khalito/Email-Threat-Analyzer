@@ -156,7 +156,7 @@ export default function SuspiciousLinks({ links, resetToggle }: Props) {
             aria-controls={listId}
             title={listVisible ? "Collapse links" : "Expand links"}
           >
-            {listVisible ? "Collapse" : "Expand"}
+            {listVisible ? "Hide links" : "Show links"}
           </button>
         )}
       </div>
