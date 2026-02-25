@@ -9,7 +9,7 @@ from app.nlp_rules import (
     ALL_CATEGORIES,
     detect_pii_requests,
 )
-from app.utils import check_domain_consistency, detect_suspicious_domain
+from app.utils import check_domain_consistency, detect_suspicious_domain, get_domain
 
 # -------------------------
 # Weight configuration (updated)
@@ -24,7 +24,7 @@ COMPOSITE_WEIGHTS = {
 
 MAX_SCORE = 100
 
-# Per-tag weights (kept but can be tuned further)
+# Per-tag weights (kept for per-link legacy scoring, can be tuned further)
 TAG_WEIGHTS: Dict[str, int] = {
     "blacklist": 100,
     "blacklisted": 100,
@@ -133,6 +133,10 @@ def _normalize_tag(t: str) -> str:
 
 
 def _score_tags(tags: List[str]) -> int:
+    """
+    Legacy per-link tag scoring kept for compatibility/debugging:
+    sums TAG_WEIGHTS and clamps to MAX_SCORE.
+    """
     total = 0
     for raw in tags:
         t = _normalize_tag(raw)
@@ -145,8 +149,33 @@ def _score_tags(tags: List[str]) -> int:
 
 
 # -------------------------
-# Technical: link scoring (returns more metadata)
+# Technical: link scoring (evidence-driven, de-duplicated by domain)
 # -------------------------
+# Evidence scoring configuration (weights reflect severity)
+_EVIDENCE_WEIGHTS: Dict[str, float] = {
+    "blacklist": 5.0,
+    "ip": 3.0,
+    "homograph": 4.0,
+    "brand_mismatch": 3.5,
+    "digit_substitution": 2.5,
+    "short": 2.0,
+    "suspicious_tld": 1.5,
+    "suspicious_keyword": 1.0,
+    "other_suspicious": 0.8,
+}
+
+# Per-evidence scaling thresholds to convert counts -> [0..1] contribution
+_EVIDENCE_SCALES: Dict[str, int] = {
+    "blacklist": 1,  # any blacklisted domain is critical
+    "ip": 2,
+    "homograph": 2,
+    "brand_mismatch": 2,
+    "digit_substitution": 3,
+    "short": 3,
+    "suspicious_tld": 4,
+    "suspicious_keyword": 6,
+    "other_suspicious": 6,
+}
 
 
 def compute_technical_score(
@@ -155,7 +184,15 @@ def compute_technical_score(
     sender_brand: Optional[str] = None,
     domain_mismatches: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[int, int, Dict[str, int]]:
-
+    """
+    Evidence-driven technical score:
+      - Count unique malicious domains per evidence type (deduplicated by domain).
+      - Each evidence type contributes up to its configured weight (scaled by counts and _EVIDENCE_SCALES).
+      - Normalize sum of contributions by the maximum possible sum of weights -> 0..100.
+    Returns:
+      (technical_percent_0_100, max_link_score_legacy, flags_counts)
+    flags_counts are unique-domain counts for key evidence types (for downstream boosts).
+    """
     if not links:
         return (
             0,
@@ -171,22 +208,29 @@ def compute_technical_score(
     flagged_links = flagged_links or set()
     domain_mismatches = domain_mismatches or []
 
-    per_link_scores: List[int] = []
+    # Normalize domain -> collect evidence sets keyed by evidence type
+    evidence_sets: Dict[str, Set[str]] = {
+        "blacklist": set(),
+        "ip": set(),
+        "homograph": set(),
+        "brand_mismatch": set(),
+        "digit_substitution": set(),
+        "short": set(),
+        "suspicious_tld": set(),
+        "suspicious_keyword": set(),
+        "other_suspicious": set(),
+    }
 
+    # map link -> per-link legacy tag score (for max_link_score legacy)
+    per_link_legacy_scores: List[int] = []
+
+    # Build a mapping of link -> reasons/tags from domain_mismatches
     mismatch_map: Dict[str, List[str]] = {}
-    for mm in domain_mismatches:
+    for mm in domain_mismatches or []:
         link = mm.get("link")
         reason = mm.get("reason")
-        if not link:
-            continue
-        mismatch_map.setdefault(link, []).append(str(reason))
-
-    flags = {
-        "ip_count": 0,
-        "short_count": 0,
-        "homograph_count": 0,
-        "blacklist_count": 0,
-    }
+        if link and reason:
+            mismatch_map.setdefault(link, []).append(str(reason).lower())
 
     for link in links:
         try:
@@ -194,42 +238,109 @@ def compute_technical_score(
         except Exception:
             det = {"tags": [], "reasons": []}
 
-        tags = [_normalize_tag(t) for t in (det.get("tags") or [])]
-        reasons = [_normalize_tag(r) for r in (det.get("reasons") or [])]
+        domain = get_domain(link)
+        # legacy per-link tag-based score
+        tags_legacy = [_normalize_tag(t) for t in (det.get("tags") or [])]
+        # include mismatch reasons as legacy tags
+        for r in mismatch_map.get(link, []):
+            tags_legacy.append(_normalize_tag(r))
+        # dedupe
+        _seen = set()
+        tags_legacy = [t for t in tags_legacy if not (t in _seen or _seen.add(t))]
+        per_link_legacy_scores.append(_score_tags(tags_legacy))
 
-        if link in flagged_links and not tags:
-            tags.append("suspicious_domain")
+        tags = set(t.lower() for t in (det.get("tags") or []))
+        reasons = set(r.lower() for r in (det.get("reasons") or []))
 
-        mm_reasons = mismatch_map.get(link, [])
-        for r in mm_reasons:
-            tags.append(_normalize_tag(r))
+        # treat flagged_links (heuristic) as suspicious_domain evidence for the domain
+        if link in flagged_links:
+            evidence_sets["other_suspicious"].add(domain)
 
-        # Deduplicate tags
-        seen = set()
-        tags = [t for t in tags if not (t in seen or seen.add(t))]
-
-        # Count special tags
-        if any(t in ("ip", "ip_address") for t in tags):
-            flags["ip_count"] += 1
-        if any(t in ("short", "shortener") for t in tags):
-            flags["short_count"] += 1
-        if any(
-            t in ("homograph", "digit_substitution", "homograph_brand") for t in tags
-        ):
-            flags["homograph_count"] += 1
+        # map tags/reasons to evidence sets (use domain as dedupe key)
         if any(t in ("blacklist", "blacklisted") for t in tags):
-            flags["blacklist_count"] += 1
+            evidence_sets["blacklist"].add(domain)
+        if any(t in ("ip", "ip_address") for t in tags):
+            evidence_sets["ip"].add(domain)
+        if any(
+            t in ("homograph", "homograph_brand", "digit_substitution") for t in tags
+        ) or any(r in ("homograph", "digit_substitution") for r in reasons):
+            # homograph/digit substitution groups
+            if any(t in ("homograph", "homograph_brand") for t in tags) or any(
+                r == "homograph" for r in reasons
+            ):
+                evidence_sets["homograph"].add(domain)
+            if any(t == "digit_substitution" for t in tags) or any(
+                r == "digit_substitution" for r in reasons
+            ):
+                evidence_sets["digit_substitution"].add(domain)
+        if any(t in ("short", "shortener") for t in tags):
+            evidence_sets["short"].add(domain)
+        if any(t in ("tld", "suspicious_tld") for t in tags) or any(
+            r in ("suspicious_tld", "tld") for r in reasons
+        ):
+            evidence_sets["suspicious_tld"].add(domain)
+        if any(t in ("suspicious_keyword",) for t in tags) or any(
+            r == "suspicious_keyword" for r in reasons
+        ):
+            evidence_sets["suspicious_keyword"].add(domain)
+        # brand mismatch / impersonation from reasons
+        if any(
+            r in ("brand_mismatch", "impersonation", "link_brand_mismatch")
+            for r in reasons
+        ) or any(
+            t in ("brand_mismatch", "impersonation", "link_brand_mismatch")
+            for t in tags
+        ):
+            evidence_sets["brand_mismatch"].add(domain)
+        # any other suspicious tags -> other_suspicious
+        for t in tags:
+            if t not in {
+                "blacklist",
+                "blacklisted",
+                "ip",
+                "ip_address",
+                "homograph",
+                "homograph_brand",
+                "digit_substitution",
+                "short",
+                "shortener",
+                "tld",
+                "suspicious_tld",
+                "suspicious_keyword",
+                "brand_mismatch",
+                "impersonation",
+                "link_brand_mismatch",
+            }:
+                # map to other_suspicious to still count
+                evidence_sets["other_suspicious"].add(domain)
 
-        link_score = _score_tags(tags)
-        per_link_scores.append(link_score)
+    # Compute per-evidence contributions (cap contribution at weight)
+    raw_total = 0.0
+    sum_of_weights = sum(_EVIDENCE_WEIGHTS.values())
 
-    avg = sum(per_link_scores) / len(per_link_scores) if per_link_scores else 0.0
-    max_link = max(per_link_scores) if per_link_scores else 0
+    for ev_key, weight in _EVIDENCE_WEIGHTS.items():
+        cnt = len(evidence_sets.get(ev_key, set()))
+        scale = max(1, _EVIDENCE_SCALES.get(ev_key, 3))
+        contribution = (min(cnt, scale) / float(scale)) * weight
+        raw_total += contribution
 
-    if max_link >= 85:
-        avg = max(avg, max_link)
+    # Normalize to 0..100 by dividing by the maximum possible raw_total (which is sum_of_weights)
+    technical_percent = 0.0
+    if sum_of_weights > 0:
+        technical_percent = (raw_total / float(sum_of_weights)) * 100.0
 
-    return clamp_score(avg), max_link, flags
+    # flags counts reflect unique-domain counts (deduped)
+    flags = {
+        "ip_count": len(evidence_sets.get("ip", set())),
+        "short_count": len(evidence_sets.get("short", set())),
+        "homograph_count": len(evidence_sets.get("homograph", set())),
+        "blacklist_count": len(evidence_sets.get("blacklist", set())),
+    }
+
+    # legacy max link score (from per-link tag sums) retained for compatibility
+    max_link = max(per_link_legacy_scores) if per_link_legacy_scores else 0
+
+    return clamp_score(technical_percent), max_link, flags
 
 
 # -------------------------
@@ -439,7 +550,7 @@ def compute_composite_score(
 
     combined_flagged_links = set(flagged_links_by_heuristic) | flagged_from_domain_check
 
-    # Link-based technical score (0-100), max per-link, and flags
+    # Link-based technical score (0-100), max per-link, and flags (unique-domain counts)
     link_tech_score_raw, max_link_score, tech_flags = compute_technical_score(
         all_links,
         flagged_links=combined_flagged_links,
@@ -450,7 +561,7 @@ def compute_composite_score(
     # Map link tech (0-100) into LINKS_MAX (0..LINKS_MAX)
     links_component = int(round(float(link_tech_score_raw) * float(LINKS_MAX) / 100.0))
 
-    # Header/domain component: sum domain reason weights
+    # Header/domain component: sum domain reason weights (unique reasons)
     domain_penalty_total = 0
     domain_reason_set = set()
     for mm in domain_mismatches:
@@ -492,7 +603,7 @@ def compute_composite_score(
         else clamp_score(technical_sum)
     )
 
-    # Apply special boosts from link flags
+    # Apply special boosts from link flags (unique-domain counts)
     if tech_flags.get("blacklist_count", 0) > 0:
         technical_percent = max(technical_percent, 75)
     if tech_flags.get("homograph_count", 0) > 0:
@@ -540,7 +651,7 @@ def compute_composite_score(
     # Domain score contribution (map domain_penalty_total -> 0..100)
     domain_score_percent = clamp_score(min(domain_penalty_total, 100))
 
-    # Composite with explicit domain weight
+    # Composite with explicit domain weight (weights assumed to sum to 1.0)
     composite = (
         technical * COMPOSITE_WEIGHTS["technical"]
         + social * COMPOSITE_WEIGHTS["social"]
@@ -553,10 +664,16 @@ def compute_composite_score(
     # Provide legacy-style domain score for transparency (cap)
     domain_score_legacy = min(MAX_DOMAIN_PENALTY, int(round(domain_penalty_total / 2)))
 
-    # Determine risk label with adjusted thresholds
-    if composite >= 70:
+    # Determine risk label with adjusted thresholds:
+    # 0–29    Low
+    # 30–59   Medium
+    # 60–79   High
+    # 80–100  Critical
+    if composite >= 80:
+        risk_label = "Critical"
+    elif composite >= 60:
         risk_label = "High"
-    elif composite >= 40:
+    elif composite >= 30:
         risk_label = "Medium"
     else:
         risk_label = "Low"
@@ -582,5 +699,6 @@ def compute_composite_score(
             "tech_flags": tech_flags,
             "domain_penalty_total": domain_penalty_total,
             "max_link_score": max_link_score,
+            "evidence_weights_sum": sum(_EVIDENCE_WEIGHTS.values()),
         },
     }

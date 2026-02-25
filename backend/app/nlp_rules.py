@@ -2,7 +2,7 @@
 import json
 import re
 from pathlib import Path
-from typing import Dict, List, Set, Tuple, Optional
+from typing import Dict, List, Set, Tuple, Optional, Any
 
 from app.utils import (
     normalize_url,
@@ -15,6 +15,11 @@ from app.utils import (
     KNOWN_BLACKLIST,
     detect_suspicious_domain,
     is_domain_whitelisted,
+    get_brand_for_domain,
+    detect_homograph,
+    get_domain_parts,
+    SHORTENER_DOMAINS,
+    extract_links_from_text,
 )
 
 # ===========================================
@@ -179,15 +184,21 @@ def is_blacklisted_domain(url: str) -> bool:
 
 
 def extract_links(text: str) -> List[str]:
-    matches = [normalize_url(m.group(0)) for m in URL_REGEX.finditer(text or "")]
-    return list(dict.fromkeys(matches))  # preserves order, removes duplicates
+    """
+    Prefer using utils.extract_links_from_text when available for normalization.
+    Fallback to regex-based extraction.
+    """
+    try:
+        return extract_links_from_text(text)
+    except Exception:
+        matches = [normalize_url(m.group(0)) for m in URL_REGEX.finditer(text or "")]
+        return list(dict.fromkeys(matches))  # preserves order, removes duplicates
 
 
 # ===========================================
 # Suspicious link heuristics + safer whitelisting
 # ===========================================
 def flag_suspicious_links(links: List[str]) -> Set[str]:
-
     flagged = set()
     for link in links:
         l = normalize_url(link)
@@ -252,70 +263,92 @@ def _normalize_text_for_matching(text: str) -> str:
 
 
 def _phrase_occurrences(text: str, phrase: str) -> int:
-
     if not phrase:
         return 0
     norm = _normalize_text_for_matching(text)
-    return len(re.findall(re.escape(phrase), norm))
+    # word-boundary aware search improves precision for many phrases
+    return len(re.findall(r"\b" + re.escape(phrase) + r"\b", norm))
 
 
 def get_matched_phrases(text: str) -> Set[str]:
     lowered = _normalize_text_for_matching(text)
     matched: Set[str] = set()
     for phrase in PHRASES_SORTED:
-        if phrase in lowered:
+        # substring match but prefer word boundaries when phrase looks like words
+        if re.search(r"\b" + re.escape(phrase) + r"\b", lowered):
+            matched.add(phrase)
+        elif phrase in lowered:
+            # fallback for punctuation-containing phrases
             matched.add(phrase)
     return matched
 
 
-def contextual_keyword_score(text: str) -> int:
-
-    if not text:
-        return 0
-
-    matched = get_matched_phrases(text)
-    score = 0
-
-    # base sum with frequency boost
-    for phrase in matched:
-        base = PHRASE_WEIGHTS.get(phrase, 0)
-        occ = _phrase_occurrences(text, phrase)
-        # diminishing returns for repeats: +50% for second, +25% for third, etc.
-        freq_bonus = 0
-        if occ > 1:
-            freq_bonus = int(base * (0.5 + 0.25 * (occ - 2))) if occ > 1 else 0
-            # Cap frequency bonus to base * 2
-            freq_bonus = min(freq_bonus, base * 2)
-        score += base + freq_bonus
-
-    # category-based bonuses (urgency / high)
-    urgency_phrases = set(CATEGORIES.get("keyword_urgency", []))
-    high_phrases = set(CATEGORIES.get("keyword_high", []))
-    urgency_hits = len(urgency_phrases & matched)
-    high_hits = len(high_phrases & matched)
-    # urgency is more serious — add fixed bonus per matched urgency phrase
-    score += urgency_hits * 30
-    score += high_hits * 12
-
-    # PII request detection (if present, add bonus)
-    pii_hits = detect_pii_requests(text)
-    if pii_hits:
-        # each unique PII pattern adds weight
-        score += len(pii_hits) * 25
-
-    # Cap at a high ceiling; leave final clamping to caller
-    return int(min(score, 5000))
+def _find_nearby_brand_mentions(text: str, phrase: str) -> bool:
+    """
+    Heuristic: returns True if a known brand appears within ~30 characters of the phrase occurrence.
+    This reduces false positives for cases like 'Google security-check' (brand + benign phrase).
+    """
+    lowered = _normalize_text_for_matching(text)
+    idx = lowered.find(phrase)
+    if idx == -1:
+        return False
+    window_start = max(0, idx - 30)
+    window_end = min(len(lowered), idx + len(phrase) + 30)
+    window = lowered[window_start:window_end]
+    for brand in get_brand_tokens():
+        if brand in window:
+            return True
+    return False
 
 
-def compute_nlp_score(text: str) -> Tuple[int, Set[str]]:
-    score = contextual_keyword_score(text)
-    matched = get_matched_phrases(text)
-    return score, matched
+def get_brand_tokens() -> Set[str]:
+    """
+    Return a set of brand tokens (keys) used for quick text scanning.
+    """
+    return set(
+        k.lower()
+        for k in (
+            list(get_brand_for_domain.__self__.keys())
+            if hasattr(get_brand_for_domain, "__self__")
+            and isinstance(get_brand_for_domain.__self__, dict)
+            else list()
+        )
+    )
+    # NOTE: fallback above is defensive; if the utils function doesn't expose mapping, build from KNOWN_BLACKLIST indirectly.
+    # We'll also include a safer fallback below:
+    # (But keep this function simple — later code will also check get_brand_for_domain on domain strings.)
 
 
-# Legacy alias
-def contains_phishing_keyword(text: str) -> Set[str]:
-    return get_matched_phrases(text)
+# Because the above reflection-based token extraction is fragile across environments,
+# build a robust brand token set by scanning known brand keys from the datasets available in utils.
+# We attempt to pull brand tokens from KNOWN_BLACKLIST and known brand domains via get_domain_parts.
+_BRAND_TOKENS: Optional[Set[str]] = None
+
+
+def _build_brand_tokens() -> Set[str]:
+    global _BRAND_TOKENS
+    if _BRAND_TOKENS is not None:
+        return _BRAND_TOKENS
+    tokens: Set[str] = set()
+    # try to glean tokens from known brands mapping via get_brand_for_domain's reverse mapping if possible
+    try:
+        # If KNOWN_BLACKLIST is available as iterable with domain-like entries, add their root labels
+        for dom in list(KNOWN_BLACKLIST):
+            if not dom:
+                continue
+            parts = get_domain_parts(dom)
+            if parts.get("root"):
+                tokens.add(parts["root"].split(".")[0])
+    except Exception:
+        pass
+    # Also include keys from KNOWN_BLACKLIST set itself (may be brand-like)
+    for blk in KNOWN_BLACKLIST:
+        if blk:
+            t = blk.split(".")[0]
+            if t:
+                tokens.add(t)
+    _BRAND_TOKENS = {t for t in tokens if t}
+    return _BRAND_TOKENS
 
 
 # ===========================================
@@ -343,6 +376,260 @@ def detect_pii_requests(text: str) -> Set[str]:
         if rx.search(text):
             found.add(key)
     return found
+
+
+# ===========================================
+# Brand stuffing detection
+# ===========================================
+def detect_brand_stuffing(
+    url: str, brand_token: Optional[str] = None
+) -> Dict[str, Any]:
+    """
+    Count occurrences of brand_token (or tokens from known data) across subdomain + path segments.
+    Returns { 'count': int, 'segments': [...], 'score': int }
+    Score is a small integer to add to NLP score when stuffing detected.
+    """
+    out = {"count": 0, "segments": [], "score": 0}
+    if not url:
+        return out
+    norm = normalize_url(url)
+    domain = get_domain(norm)
+    parts = get_domain_parts(domain)
+    sub = parts.get("subdomain") or ""
+    path = ""
+    try:
+        path = url.split("/", 3)[-1] if "/" in url else ""
+    except Exception:
+        path = ""
+    segments = []
+    if sub:
+        segments.extend(sub.split("."))
+    if path:
+        # split path into segments by slash and hyphen
+        path_segments = [p for p in re.split(r"[\/\-]+", path) if p]
+        segments.extend(path_segments)
+    # determine tokens to check
+    tokens_to_check = set()
+    if brand_token:
+        tokens_to_check.add(brand_token.lower())
+    else:
+        # fall back to built brand tokens
+        tokens_to_check.update(_build_brand_tokens())
+    count = 0
+    matched_segments = []
+    for seg in segments:
+        seg_l = seg.lower()
+        for t in tokens_to_check:
+            if not t:
+                continue
+            # exact token or token appears within segment
+            if seg_l == t or t in seg_l:
+                count += 1
+                matched_segments.append(seg)
+    out["count"] = count
+    out["segments"] = matched_segments
+    # scoring: small penalty per extra repetition beyond first (e.g., 5 points each)
+    if count > 1:
+        out["score"] = (count - 1) * 6
+    return out
+
+
+# ===========================================
+# Short link expansion hint (no network)
+# ===========================================
+def short_link_expand_hint(link: str) -> Dict[str, Any]:
+    """
+    Best-effort helper to indicate whether a link is a shortener and how to expand it.
+    We DO NOT perform network requests here — this function returns a hint:
+    {
+        'is_shortener': bool,
+        'method': 'http_head'|'known_service'|'none',
+        'note': str
+    }
+    If you want the actual expanded target, perform a HEAD/GET (with redirects) from upstream code.
+    """
+    try:
+        l = normalize_url(link)
+    except Exception:
+        l = link or ""
+    dom = get_domain(l)
+    is_short = dom in SHORTENER_DOMAINS or is_shortener(l)
+    if is_short:
+        # Many shorteners require a HEAD request to be expanded; indicate that.
+        return {
+            "is_shortener": True,
+            "method": "http_head",
+            "note": "Perform an upstream HTTP HEAD/GET with redirects allowed to expand short link safely.",
+        }
+    return {
+        "is_shortener": False,
+        "method": "none",
+        "note": "Not recognized as known shortener.",
+    }
+
+
+# ===========================================
+# Phrase contextual scoring and final aggregator
+# ===========================================
+def contextual_keyword_score(text: str, links: Optional[List[str]] = None) -> int:
+    """
+    Improved contextual scoring:
+      - uses phrase weights and diminishing returns per repetition
+      - reduces urgency phrase weight unless it's paired with suspicious link/PII
+      - reduces weight when phrase appears adjacent to known brand tokens
+      - adds link-based and homograph-based signals
+      - adds brand stuffing penalties
+    """
+    if not text:
+        return 0
+
+    links = links or extract_links(text)
+    matched = get_matched_phrases(text)
+    score = 0
+
+    # Precompute some signals
+    flagged_links = flag_suspicious_links(links)
+    flagged_link_count = len(flagged_links)
+    pii_hits = detect_pii_requests(text)
+    brand_tokens = _build_brand_tokens()
+
+    # Phrase scoring with frequency + nearby-brand context
+    for phrase in matched:
+        base = PHRASE_WEIGHTS.get(phrase, 0)
+        occ = _phrase_occurrences(text, phrase)
+        # frequency bonus (smaller, capped)
+        freq_bonus = 0
+        if occ > 1:
+            # 2nd occurrence: +40%; each subsequent +20% of base, capped at 150% of base
+            freq_bonus = int(base * (0.4 + 0.2 * (occ - 2))) if occ > 1 else 0
+            freq_bonus = min(freq_bonus, int(base * 1.5))
+        # urgency downweight unless paired with link or PII
+        urgency_phrases = set(CATEGORIES.get("keyword_urgency", []))
+        is_urgency = phrase in urgency_phrases
+        contribution = base + freq_bonus
+        if is_urgency:
+            # default de-emphasis
+            contribution = int(contribution * 0.35)
+            # boost if suspicious link or PII present
+            if flagged_link_count > 0 or pii_hits:
+                contribution = int(contribution * 2.5)  # strong boost in combined cases
+
+        # reduce if near a brand token (to avoid false positives like "Google security-check")
+        if _find_nearby_brand_mentions(text, phrase):
+            contribution = int(contribution * 0.45)
+
+        score += contribution
+
+    # category-based small bonuses (de-emphasized compared to earlier)
+    urgency_phrases = set(CATEGORIES.get("keyword_urgency", []))
+    high_phrases = set(CATEGORIES.get("keyword_high", []))
+    urgency_hits = len(urgency_phrases & matched)
+    high_hits = len(high_phrases & matched)
+    # de-emphasize urgency default contribution
+    score += urgency_hits * 8
+    score += high_hits * 10
+
+    # PII increases weight more strongly (social engineering signal)
+    if pii_hits:
+        score += len(pii_hits) * 28
+
+    # Link-based boosts
+    if flagged_link_count:
+        # each flagged link adds base 30 points (higher for multiple)
+        score += flagged_link_count * 30
+    # If any link is a shortener, add small suspicious weight and note it
+    for l in links:
+        if is_shortener(l):
+            score += 12
+
+    # Homograph detection: for each link, if homograph against a known brand exists -> bump score
+    for l in links:
+        dom = get_domain(l)
+        # check quick brand candidate via get_brand_for_domain or brand tokens in domain
+        candidate_brand = get_brand_for_domain(dom)
+        # if brand token present in domain textually (but not canonical), check homograph details
+        if candidate_brand is None:
+            # try token-based brand guess
+            for t in list(brand_tokens)[:20]:  # limit checked tokens for speed
+                if not t:
+                    continue
+                if t in dom:
+                    candidate_brand = t
+                    break
+        if candidate_brand:
+            try:
+                homog = detect_homograph(dom, candidate_brand)
+                if homog.get("mixed_scripts"):
+                    score += 28
+                if homog.get("matches_brand") and homog.get("puny_decoded"):
+                    score += 22
+            except Exception:
+                pass
+
+    # Brand stuffing penalties
+    for l in links:
+        # prefer brand token discovered from domain
+        dom = get_domain(l)
+        brand_guess = get_brand_for_domain(dom)
+        bs = detect_brand_stuffing(l, brand_guess)
+        if bs.get("score"):
+            score += bs.get("score", 0)
+
+    # final cap (defensive)
+    return int(min(score, 10000))
+
+
+def compute_nlp_score(text: str) -> Tuple[int, Set[str]]:
+    """
+    Backwards-compatible: returns (score, matched_phrases).
+    For richer data use compute_nlp_score_details.
+    """
+    score = contextual_keyword_score(text)
+    matched = get_matched_phrases(text)
+    return score, matched
+
+
+def compute_nlp_score_details(text: str) -> Dict[str, Any]:
+    """
+    Returns a detailed breakdown:
+    {
+      'score': int,
+      'matched_phrases': set([...]),
+      'links': [...],
+      'flagged_links': [...],
+      'pii_hits': [...],
+      'brand_stuffing': [{...}, ...],
+      'short_link_hints': [{...}, ...],
+    }
+    """
+    links = extract_links(text)
+    matched = get_matched_phrases(text)
+    score = contextual_keyword_score(text, links)
+    flagged = flag_suspicious_links(links)
+    pii_hits = detect_pii_requests(text)
+    brand_stuffing_list = []
+    short_hints = []
+    for l in links:
+        dom = get_domain(l)
+        brand_guess = get_brand_for_domain(dom)
+        bs = detect_brand_stuffing(l, brand_guess)
+        if bs.get("count", 0) > 1:
+            brand_stuffing_list.append({"url": l, "details": bs})
+        short_hints.append({"url": l, "short_hint": short_link_expand_hint(l)})
+    return {
+        "score": score,
+        "matched_phrases": matched,
+        "links": links,
+        "flagged_links": list(flagged),
+        "pii_hits": list(pii_hits),
+        "brand_stuffing": brand_stuffing_list,
+        "short_link_hints": short_hints,
+    }
+
+
+# Legacy alias
+def contains_phishing_keyword(text: str) -> Set[str]:
+    return get_matched_phrases(text)
 
 
 # Expose module-level variables

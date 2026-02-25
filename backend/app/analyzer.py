@@ -188,6 +188,7 @@ def extract_email_headers(email_text: str) -> Dict[str, Optional[str]]:
         "subject": subject_match.group(1).strip() if subject_match else None,
     }
 
+
 # ============================================================
 # ATTACHMENT EXTRACTION (MIME-aware + fallback)
 # ============================================================
@@ -210,7 +211,9 @@ def extract_attachments_from_text(email_text: str) -> Optional[List[Dict[str, An
                 continue
 
             filename = part.get_filename()
-            content_disposition = part.get_content_disposition()  # 'attachment', 'inline', or None
+            content_disposition = (
+                part.get_content_disposition()
+            )  # 'attachment', 'inline', or None
 
             # treat as attachment when Content-Disposition says attachment or a filename is present
             if not filename and content_disposition != "attachment":
@@ -248,7 +251,9 @@ def extract_attachments_from_text(email_text: str) -> Optional[List[Dict[str, An
                     double_inner = exts[-2]
 
             filename_lower = filename.lower()
-            suspicious_keywords = [kw for kw in SUSPICIOUS_FILENAME_KEYWORDS if kw in filename_lower]
+            suspicious_keywords = [
+                kw for kw in SUSPICIOUS_FILENAME_KEYWORDS if kw in filename_lower
+            ]
 
             archive_suspicious_keyword = False
             if is_archive:
@@ -287,7 +292,9 @@ def extract_attachments_from_text(email_text: str) -> Optional[List[Dict[str, An
 
     # --- Fallback: legacy "Attachments:" header-style parsing ---
     if not attachments:
-        m = re.search(r"^Attachment(?:s)?:\s*(.+)$", email_text, re.MULTILINE | re.IGNORECASE)
+        m = re.search(
+            r"^Attachment(?:s)?:\s*(.+)$", email_text, re.MULTILINE | re.IGNORECASE
+        )
         if m:
             raw = m.group(1).strip()
 
@@ -302,18 +309,35 @@ def extract_attachments_from_text(email_text: str) -> Optional[List[Dict[str, An
                 # try to extract a size in parentheses/brackets or after a dash
                 size_bytes: Optional[int] = None
                 size_label: Optional[str] = None
-                size_m = re.search(r"(?:\(|\[|-)\s*([0-9]+(?:\.[0-9]+)?\s*(?:b|bytes|kb|k|mb|m|gb|g))\s*(?:\)|\]|$)", part, re.IGNORECASE)
+                size_m = re.search(
+                    r"(?:\(|\[|-)\s*([0-9]+(?:\.[0-9]+)?\s*(?:b|bytes|kb|k|mb|m|gb|g))\s*(?:\)|\]|$)",
+                    part,
+                    re.IGNORECASE,
+                )
                 if size_m:
                     size_label = size_m.group(1)
                     size_bytes = _parse_size_to_bytes(size_label)
                     # remove the size part from filename text
-                    part = re.sub(r"(?:\(|\[|-)\s*[0-9]+(?:\.[0-9]+)?\s*(?:b|bytes|kb|k|mb|m|gb|g)\s*(?:\)|\]|$)", "", part, flags=re.IGNORECASE).strip()
+                    part = re.sub(
+                        r"(?:\(|\[|-)\s*[0-9]+(?:\.[0-9]+)?\s*(?:b|bytes|kb|k|mb|m|gb|g)\s*(?:\)|\]|$)",
+                        "",
+                        part,
+                        flags=re.IGNORECASE,
+                    ).strip()
                 else:
-                    size_m2 = re.search(r"\b([0-9]+(?:\.[0-9]+)?\s*(?:b|bytes|kb|k|mb|m|gb|g))\b", part, re.IGNORECASE)
+                    size_m2 = re.search(
+                        r"\b([0-9]+(?:\.[0-9]+)?\s*(?:b|bytes|kb|k|mb|m|gb|g))\b",
+                        part,
+                        re.IGNORECASE,
+                    )
                     if size_m2:
                         size_label = size_m2.group(1)
                         size_bytes = _parse_size_to_bytes(size_label)
-                        part = re.sub(re.escape(size_m2.group(1)), "", part).replace("-", " ").strip()
+                        part = (
+                            re.sub(re.escape(size_m2.group(1)), "", part)
+                            .replace("-", " ")
+                            .strip()
+                        )
 
                 filename = part.strip()
                 if not filename:
@@ -333,7 +357,9 @@ def extract_attachments_from_text(email_text: str) -> Optional[List[Dict[str, An
                         double_inner = exts[-2]
 
                 filename_lower = filename.lower()
-                suspicious_keywords = [kw for kw in SUSPICIOUS_FILENAME_KEYWORDS if kw in filename_lower]
+                suspicious_keywords = [
+                    kw for kw in SUSPICIOUS_FILENAME_KEYWORDS if kw in filename_lower
+                ]
 
                 archive_suspicious_keyword = False
                 if is_archive:
@@ -366,6 +392,7 @@ def extract_attachments_from_text(email_text: str) -> Optional[List[Dict[str, An
                 )
 
     return attachments if attachments else None
+
 
 # ============================================================
 # LINK ENRICHMENT
