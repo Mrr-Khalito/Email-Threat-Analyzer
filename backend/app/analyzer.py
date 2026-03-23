@@ -774,6 +774,7 @@ def compute_link_risks(
 # Suggestion engine
 # -------------------------
 def generate_suggestions(
+    risk_score: int,
     risk_label: str,
     headers: Dict[str, Optional[str]],
     suspicious_links: List[str],
@@ -789,50 +790,51 @@ def generate_suggestions(
     content_analysis = content_analysis or {}
     recs: List[str] = []
 
-    # Absolute safe case: no indicators, no need for noisy advice
-    no_mismatches = not (domain_check.get("mismatches") or [])
-    no_header_flags = not (header_spoof.get("flags") or [])
-    no_content_risks = not (
-        content_analysis.get("hidden_html_detected")
-        or content_analysis.get("quishing_risk")
-    )
-    no_suspicious_input = not suspicious_links and not suspicious_words
-    no_enriched_link_risks = True
-    for link_obj in (enriched_links or [])[:MAX_SUGGESTION_INPUT_LINKS]:
-        tags = {_safe_lower(t) for t in (link_obj.get("tags") or [])}
-        reasons = {_safe_lower(r) for r in (link_obj.get("reasons") or [])}
-        if (
-            {"ip", "ip_address"} & tags
-            or {"ip_address"} & reasons
-            or {"http", "plain_http"} & tags
-            or {"plain_http"} & reasons
-            or {"short", "shortener"} & tags
-            or {"shortener"} & reasons
-            or {"suspicious_tld", "tld"} & tags
-            or {"tld"} & reasons
-            or {"blacklisted", "blacklist"} & tags
-            or {"blacklist"} & reasons
-            or {"homograph"} & tags
-            or {"homograph"} & reasons
-            or {"impersonation"} & tags
-            or {"impersonation"} & reasons
-            or {"brand_impostor"} & tags
-            or {"brand_impostor"} & reasons
-        ):
-            no_enriched_link_risks = False
-            break
+    # Only the exact zero-risk case gets the safe message
+    if risk_score == 0:
+        no_mismatches = not (domain_check.get("mismatches") or [])
+        no_header_flags = not (header_spoof.get("flags") or [])
+        no_content_risks = not (
+            content_analysis.get("hidden_html_detected")
+            or content_analysis.get("quishing_risk")
+        )
+        no_suspicious_input = not suspicious_links and not suspicious_words
 
-    if (
-        risk_label == "Low"
-        and no_mismatches
-        and no_header_flags
-        and no_content_risks
-        and no_suspicious_input
-        and no_enriched_link_risks
-    ):
-        return [
-            "Safe: No risk indicators detected. Email appears legitimate and safe to use."
-        ]
+        no_enriched_link_risks = True
+        for link_obj in (enriched_links or [])[:MAX_SUGGESTION_INPUT_LINKS]:
+            tags = {_safe_lower(t) for t in (link_obj.get("tags") or [])}
+            reasons = {_safe_lower(r) for r in (link_obj.get("reasons") or [])}
+            if (
+                {"ip", "ip_address"} & tags
+                or {"ip_address"} & reasons
+                or {"http", "plain_http"} & tags
+                or {"plain_http"} & reasons
+                or {"short", "shortener"} & tags
+                or {"shortener"} & reasons
+                or {"suspicious_tld", "tld"} & tags
+                or {"tld"} & reasons
+                or {"blacklisted", "blacklist"} & tags
+                or {"blacklist"} & reasons
+                or {"homograph"} & tags
+                or {"homograph"} & reasons
+                or {"impersonation"} & tags
+                or {"impersonation"} & reasons
+                or {"brand_impostor"} & tags
+                or {"brand_impostor"} & reasons
+            ):
+                no_enriched_link_ris = False
+                break
+
+        if (
+            no_mismatches
+            and no_header_flags
+            and no_content_risks
+            and no_suspicious_input
+            and no_enriched_link_risks
+        ):
+            return [
+                "Safe: No risk indicators detected. Email appears legitimate and safe to use."
+            ]
 
     # header mismatch
     if (
@@ -986,6 +988,7 @@ def generate_suggestions(
     prioritized.sort(key=lambda x: 0 if x.startswith("⚠") else 1)
     return prioritized[:max_suggestions]
 
+
 # -------------------------
 # Main analyzer
 # -------------------------
@@ -1056,6 +1059,7 @@ def analyze_email(email_text: str) -> Dict[str, Any]:
         suspicious_words = scores.get("matched_phrases", []) or []
 
     suggestions = generate_suggestions(
+        risk_score=int(composite_score or 0),
         risk_label=risk_label,
         headers=headers,
         suspicious_links=list(flagged_links),
