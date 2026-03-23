@@ -789,6 +789,51 @@ def generate_suggestions(
     content_analysis = content_analysis or {}
     recs: List[str] = []
 
+    # Absolute safe case: no indicators, no need for noisy advice
+    no_mismatches = not (domain_check.get("mismatches") or [])
+    no_header_flags = not (header_spoof.get("flags") or [])
+    no_content_risks = not (
+        content_analysis.get("hidden_html_detected")
+        or content_analysis.get("quishing_risk")
+    )
+    no_suspicious_input = not suspicious_links and not suspicious_words
+    no_enriched_link_risks = True
+    for link_obj in (enriched_links or [])[:MAX_SUGGESTION_INPUT_LINKS]:
+        tags = {_safe_lower(t) for t in (link_obj.get("tags") or [])}
+        reasons = {_safe_lower(r) for r in (link_obj.get("reasons") or [])}
+        if (
+            {"ip", "ip_address"} & tags
+            or {"ip_address"} & reasons
+            or {"http", "plain_http"} & tags
+            or {"plain_http"} & reasons
+            or {"short", "shortener"} & tags
+            or {"shortener"} & reasons
+            or {"suspicious_tld", "tld"} & tags
+            or {"tld"} & reasons
+            or {"blacklisted", "blacklist"} & tags
+            or {"blacklist"} & reasons
+            or {"homograph"} & tags
+            or {"homograph"} & reasons
+            or {"impersonation"} & tags
+            or {"impersonation"} & reasons
+            or {"brand_impostor"} & tags
+            or {"brand_impostor"} & reasons
+        ):
+            no_enriched_link_risks = False
+            break
+
+    if (
+        risk_label == "Low"
+        and no_mismatches
+        and no_header_flags
+        and no_content_risks
+        and no_suspicious_input
+        and no_enriched_link_risks
+    ):
+        return [
+            "Safe: No risk indicators detected. Email appears legitimate and safe to use."
+        ]
+
     # header mismatch
     if (
         headers.get("from")
@@ -876,7 +921,7 @@ def generate_suggestions(
         recs.append("If unsure, forward to security for review.")
     elif risk_label == "Low":
         recs.append(
-            "Low risk: Email appears low-risk but remain cautious and avoid sharing sensitive information."
+            "Low risk: Minor indicators may be present. Review carefully before taking action."
         )
         recs.append(
             "If the message requests unusual actions, verify via another channel."
@@ -940,7 +985,6 @@ def generate_suggestions(
 
     prioritized.sort(key=lambda x: 0 if x.startswith("⚠") else 1)
     return prioritized[:max_suggestions]
-
 
 # -------------------------
 # Main analyzer
