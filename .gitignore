@@ -31,3 +31,9 @@ Thumbs.db
 .vscode/
 *.sublime-project
 *.sublime-workspace
+
+
+# =========================
+# Model
+# =========================
+backend/distliBERT/
