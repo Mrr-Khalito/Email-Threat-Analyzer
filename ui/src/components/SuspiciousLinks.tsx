@@ -1,9 +1,12 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 
 type LinkItem = {
   url: string;
-  tags: string[]; // e.g., ["IP", "http", "flagged", "shortener"]
-  domain: string;
+  domain?: string;
+  tags?: string[];
+  reasons?: string[];
+  risk_score?: number;
+  label?: string;
 };
 
 type Props = {
@@ -11,200 +14,301 @@ type Props = {
   resetToggle?: boolean;
 };
 
-function safeOpenInNewTab(url: string) {
-  // open in a new tab safely
-  window.open(url, "_blank", "noopener,noreferrer");
+const MAX_VISIBLE_TAGS = 4;
+
+const normalizeTag = (value: string) =>
+  String(value || "")
+    .trim()
+    .toLowerCase();
+
+const uniquePreserveOrder = (items: string[]) => {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of items) {
+    const cleaned = String(item || "").trim();
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(cleaned);
+  }
+  return out;
+};
+
+const parseUrl = (raw: string) => {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return null;
+
+  try {
+    const normalized = /^https?:\/\//i.test(trimmed)
+      ? trimmed
+      : `https://${trimmed}`;
+    const parsed = new URL(normalized);
+
+    return {
+      href: parsed.href,
+      protocol: parsed.protocol,
+      host: parsed.host,
+      hostname: parsed.hostname,
+      pathname: parsed.pathname || "/",
+      search: parsed.search || "",
+      origin: parsed.origin,
+    };
+  } catch {
+    return { href: trimmed };
+  }
+};
+
+const safeOpenInNewTab = (url: string) => {
+  const opened = window.open(url, "_blank", "noopener,noreferrer");
+  if (opened) {
+    try {
+      opened.opener = null;
+    } catch {
+      // ignore
+    }
+  }
+};
+
+const isSuspiciousTag = (tag: string) => {
+  const t = normalizeTag(tag);
+  return [
+    "flagged",
+    "suspicious",
+    "blacklisted",
+    "blacklist",
+    "homograph",
+    "impersonation",
+    "phishing",
+    "malware",
+    "plain_http",
+    "http",
+    "short",
+    "shortener",
+    "suspicious_tld",
+    "ip",
+  ].includes(t);
+};
+
+const isFlaggedLink = (item: LinkItem) => {
+  const tags = (item.tags || []).map(normalizeTag);
+  const riskScore = typeof item.risk_score === "number" ? item.risk_score : 0;
+
+  return (
+    tags.some(isSuspiciousTag) ||
+    riskScore >= 60 ||
+    normalizeTag(item.label || "") === "critical" ||
+    normalizeTag(item.label || "") === "high"
+  );
+};
+
+const getBadgeTone = (tag: string) => {
+  const t = normalizeTag(tag);
+  if (
+    [
+      "blacklisted",
+      "blacklist",
+      "homograph",
+      "impersonation",
+      "phishing",
+      "malware",
+      "critical",
+    ].includes(t)
+  ) {
+    return "danger";
+  }
+  if (
+    [
+      "ip",
+      "http",
+      "plain_http",
+      "short",
+      "shortener",
+      "suspicious_tld",
+    ].includes(t)
+  ) {
+    return "warning";
+  }
+  if (["whitelisted_domain", "safe"].includes(t)) return "safe";
+  return "neutral";
+};
+
+function LinkBadge({ value }: { value: string }) {
+  const tone = getBadgeTone(value);
+  return <span className={`slinks-tag slinks-tag-${tone}`}>{value}</span>;
 }
 
 export default function SuspiciousLinks({ links, resetToggle }: Props) {
+  const [listVisible, setListVisible] = useState(true);
   const [inspectOpen, setInspectOpen] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [selected, setSelected] = useState<LinkItem | null>(null);
-  const [copyFeedback, setCopyFeedback] = useState<string | null>(null);
-
-  const [listVisible, setListVisible] = useState(false);
 
   const modalRef = useRef<HTMLDivElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  const normalizedLinks = useMemo(() => {
+    return (links || []).map((item) => ({
+      ...item,
+      url: String(item.url || "").trim(),
+      domain: String(item.domain || "").trim(),
+      tags: uniquePreserveOrder((item.tags || []).map(String).filter(Boolean)),
+      reasons: uniquePreserveOrder(
+        (item.reasons || []).map(String).filter(Boolean),
+      ),
+    }));
+  }, [links]);
 
   useEffect(() => {
-    if (resetToggle) setListVisible(false);
+    if (resetToggle) {
+      setListVisible(false);
+      setInspectOpen(false);
+      setConfirmOpen(false);
+      setSelected(null);
+    }
   }, [resetToggle]);
 
-  // Close modals with Escape
   useEffect(() => {
-    function onKey(e: KeyboardEvent) {
+    const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setInspectOpen(false);
         setConfirmOpen(false);
         setSelected(null);
       }
-    }
+    };
+
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  // Set focus to the modal when opened
   useEffect(() => {
-    if ((inspectOpen || confirmOpen) && modalRef.current) {
-      modalRef.current.focus();
+    if (inspectOpen || confirmOpen) {
+      closeBtnRef.current?.focus();
+      modalRef.current?.focus();
     }
   }, [inspectOpen, confirmOpen]);
 
   const handleCopy = async (url: string) => {
     try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
+      if (navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(url);
-      } else {
-        // fallback
-        const ta = document.createElement("textarea");
-        ta.value = url;
-        ta.style.position = "fixed";
-        ta.style.left = "-9999px";
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand("copy");
-        document.body.removeChild(ta);
+        return;
       }
-      setCopyFeedback("Copied!");
-      setTimeout(() => setCopyFeedback(null), 1500);
+
+      const ta = document.createElement("textarea");
+      ta.value = url;
+      ta.setAttribute("readonly", "true");
+      ta.style.position = "fixed";
+      ta.style.left = "-9999px";
+      ta.style.top = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.body.removeChild(ta);
     } catch {
-      setCopyFeedback("Copy failed");
-      setTimeout(() => setCopyFeedback(null), 1500);
+      // ignore copy errors silently
     }
   };
 
-  const handleOpenClick = (e: React.MouseEvent, link: LinkItem) => {
-    // If flagged (suspicious), do not navigate — show confirm modal
-    if (link.tags.includes("flagged")) {
-      e.preventDefault();
-      setSelected(link);
-      setConfirmOpen(true);
-      return;
-    }
-    // If not flagged, prefer to open in a new tab safely:
-    e.preventDefault();
-    safeOpenInNewTab(link.url);
+  const openLink = (item: LinkItem) => {
+    if (!item.url) return;
+    safeOpenInNewTab(item.url);
   };
 
-  const handleInspectClick = (link: LinkItem) => {
-    setSelected(link);
-    setInspectOpen(true);
-  };
-
-  const onConfirmOpenAnyway = () => {
-    if (selected) safeOpenInNewTab(selected.url);
-    setConfirmOpen(false);
-    setSelected(null);
-  };
-
-  const onCloseModals = () => {
+  const closeModals = () => {
     setInspectOpen(false);
     setConfirmOpen(false);
     setSelected(null);
   };
 
-  // parse URL details for inspect modal
-  const parseUrl = (u?: string) => {
-    if (!u) return null;
-    try {
-      let urlStr = u.trim();
+  const handlePrimaryOpen = (e: React.MouseEvent, item: LinkItem) => {
+    e.preventDefault();
 
-      if (!/^https?:\/\//i.test(urlStr)) {
-        urlStr = "https://" + urlStr;
-      }
-
-      const parsed = new URL(urlStr);
-      return {
-        href: parsed.href,
-        protocol: parsed.protocol,
-        host: parsed.host,
-        hostname: parsed.hostname,
-        port: parsed.port,
-        pathname: parsed.pathname,
-        search: parsed.search,
-        origin: parsed.origin,
-      };
-    } catch {
-      return { href: u };
+    if (isFlaggedLink(item)) {
+      setSelected(item);
+      setConfirmOpen(true);
+      return;
     }
+
+    openLink(item);
   };
 
-  // Toggle the whole links area (header button)
-  const toggleListVisibility = () => {
-    setListVisible((v) => !v);
+  const handleInspect = (item: LinkItem) => {
+    setSelected(item);
+    setInspectOpen(true);
   };
 
-  const listId = "slinks-list";
-
-  // When visible -> render all links
-  const visibleLinks = listVisible ? links : [];
+  const visibleLinks = listVisible ? normalizedLinks : [];
 
   return (
     <section className="slinks-container" aria-labelledby="slinks-heading">
       <div className="slinks-header">
-        <h3 id="slinks-heading" className="slinks-title">
-          Suspicious links
-        </h3>
+        <div>
+          <h3 id="slinks-heading" className="slinks-title">
+            Suspicious links
+          </h3>
+        </div>
 
-        {/* Header-side Expand/Collapse button (on the right) */}
-        {links && links.length > 0 && (
+        {normalizedLinks.length > 0 && (
           <button
             type="button"
             className="slinks-toggle-btn"
-            onClick={toggleListVisibility}
+            onClick={() => setListVisible((v) => !v)}
             aria-expanded={listVisible}
-            aria-controls={listId}
-            title={listVisible ? "Collapse links" : "Expand links"}
+            aria-controls="slinks-list"
           >
             {listVisible ? "Hide links" : "Show links"}
           </button>
         )}
       </div>
 
-      {/* No links at all */}
-      {!links || links.length === 0 ? (
+      {normalizedLinks.length === 0 ? (
         <div className="slinks-empty" role="status" aria-live="polite">
           No links found in the email.
         </div>
       ) : (
-        // When listVisible is false we intentionally render nothing (user requested control)
         <>
           {listVisible && (
-            <ul id={listId} className="slinks-list" role="list">
-              {visibleLinks.map((link, i) => {
-                const isFlagged = link.tags.includes("flagged");
+            <ul id="slinks-list" className="slinks-list" role="list">
+              {visibleLinks.map((link, idx) => {
+                const tags = uniquePreserveOrder(
+                  (link.tags || []).slice(0, MAX_VISIBLE_TAGS),
+                );
+                const flagged = isFlaggedLink(link);
+                const displayDomain =
+                  link.domain ||
+                  parseUrl(link.url || "")?.hostname ||
+                  "unknown";
+
                 return (
-                  <li key={i} className="slinks-item">
+                  <li key={`${link.url}-${idx}`} className="slinks-item">
                     <div className="slinks-main">
-                      {/* Keep href so right-click "Open in new tab" still works.
-                          We intercept left-click for flagged links. */}
                       <a
-                        className={`slinks-link ${
-                          isFlagged ? "suspicious" : "safe"
-                        }`}
+                        className={`slinks-link ${flagged ? "suspicious" : "safe"}`}
                         href={link.url}
                         target="_blank"
-                        rel="noopener noreferrer nofollow"
+                        rel="noopener noreferrer"
                         title={link.url}
-                        onClick={(e) => handleOpenClick(e, link)}
+                        onClick={(e) => handlePrimaryOpen(e, link)}
                       >
                         {link.url}
                       </a>
 
                       <div className="slinks-meta">
-                        <span className="slinks-domain" title={link.domain}>
-                          {link.domain}
+                        <span className="slinks-domain" title={displayDomain}>
+                          {displayDomain}
                         </span>
-                        {link.tags.map((t) => (
-                          <span
-                            key={t}
-                            className={`slinks-tag slinks-tag-${t.toLowerCase()}`}
-                            aria-hidden
-                          >
-                            {t}
-                          </span>
-                        ))}
                       </div>
+
+                      {tags.length > 0 && (
+                        <div
+                          className="slinks-badges"
+                          aria-label={`Tags for ${link.url}`}
+                        >
+                          {tags.map((tag) => (
+                            <LinkBadge key={tag} value={tag} />
+                          ))}
+                        </div>
+                      )}
                     </div>
 
                     <div
@@ -215,12 +319,9 @@ export default function SuspiciousLinks({ links, resetToggle }: Props) {
                       <button
                         type="button"
                         className="slinks-action-btn"
-                        onClick={(e) => handleOpenClick(e as any, link)}
-                        aria-label={`Open ${link.url}`}
+                        onClick={(e) => handlePrimaryOpen(e, link)}
                         title={
-                          isFlagged
-                            ? "Open (requires confirmation)"
-                            : "Open link in new tab"
+                          flagged ? "Open with warning" : "Open link in new tab"
                         }
                       >
                         Open
@@ -230,17 +331,15 @@ export default function SuspiciousLinks({ links, resetToggle }: Props) {
                         type="button"
                         className="slinks-action-btn"
                         onClick={() => handleCopy(link.url)}
-                        aria-label={`Copy ${link.url}`}
                         title="Copy link to clipboard"
                       >
-                        {copyFeedback ? copyFeedback : "Copy"}
+                        Copy
                       </button>
 
                       <button
                         type="button"
                         className="slinks-action-btn"
-                        onClick={() => handleInspectClick(link)}
-                        aria-label={`Inspect ${link.url}`}
+                        onClick={() => handleInspect(link)}
                         title="Inspect link details"
                       >
                         Inspect
@@ -254,23 +353,23 @@ export default function SuspiciousLinks({ links, resetToggle }: Props) {
         </>
       )}
 
-      {/* -------- INSPECT MODAL (shows details, never navigates) -------- */}
       {inspectOpen && selected && (
         <div
           className="modal-overlay"
           role="dialog"
           aria-modal="true"
           aria-labelledby="inspect-title"
-          onClick={onCloseModals}
+          onClick={closeModals}
         >
           <div
             className="modal-panel"
-            role="document"
             ref={modalRef}
             tabIndex={-1}
+            role="document"
             onClick={(e) => e.stopPropagation()}
           >
             <h4 id="inspect-title">Link details</h4>
+
             <div className="modal-content">
               <pre className="url-preview" aria-label="Link preview">
                 {selected.url}
@@ -285,12 +384,21 @@ export default function SuspiciousLinks({ links, resetToggle }: Props) {
               </div>
 
               <div className="flag-reasons">
-                <strong>Flags:</strong>{" "}
-                {selected.tags.length ? selected.tags.join(" • ") : "None"}
+                <strong>Tags:</strong>{" "}
+                {selected.tags && selected.tags.length > 0
+                  ? selected.tags.join(" • ")
+                  : "None"}
               </div>
+
+              {selected.reasons && selected.reasons.length > 0 && (
+                <div className="flag-reasons">
+                  <strong>Reasons:</strong> {selected.reasons.join(" • ")}
+                </div>
+              )}
 
               <div className="modal-actions">
                 <button
+                  ref={closeBtnRef}
                   type="button"
                   className="btn btn-secondary"
                   onClick={() => handleCopy(selected.url)}
@@ -302,16 +410,14 @@ export default function SuspiciousLinks({ links, resetToggle }: Props) {
                   type="button"
                   className="btn btn-danger"
                   onClick={() => {
-                    // open after inspect if user explicitly requests
-                    safeOpenInNewTab(selected.url);
-                    setInspectOpen(false);
-                    setSelected(null);
+                    openLink(selected);
+                    closeModals();
                   }}
                 >
                   Open in new tab
                 </button>
 
-                <button type="button" className="btn" onClick={onCloseModals}>
+                <button type="button" className="btn" onClick={closeModals}>
                   Close
                 </button>
               </div>
@@ -320,35 +426,41 @@ export default function SuspiciousLinks({ links, resetToggle }: Props) {
         </div>
       )}
 
-      {/* -------- CONFIRM OPEN MODAL (for flagged links) -------- */}
       {confirmOpen && selected && (
         <div
           className="modal-overlay confirm"
           role="dialog"
           aria-modal="true"
           aria-labelledby="confirm-title"
-          onClick={onCloseModals}
+          onClick={closeModals}
         >
           <div
             className="modal-panel"
-            role="document"
             ref={modalRef}
             tabIndex={-1}
+            role="document"
             onClick={(e) => e.stopPropagation()}
           >
-            <h4 id="confirm-title">Warning — Suspicious link</h4>
+            <h4 id="confirm-title">Warning — suspicious link</h4>
 
             <div className="modal-content">
               <p>
-                The link you are about to open has been flagged as suspicious.
-                Opening it may expose you to phishing, malware, or other
-                malicious content.
+                This link was flagged by the detection pipeline. Opening it may
+                expose you to phishing or malicious content.
               </p>
 
               <div className="flag-reasons">
-                <strong>Flags:</strong>{" "}
-                {selected.tags.length ? selected.tags.join(" • ") : "Unknown"}
+                <strong>Tags:</strong>{" "}
+                {selected.tags && selected.tags.length > 0
+                  ? selected.tags.join(" • ")
+                  : "Unknown"}
               </div>
+
+              {selected.reasons && selected.reasons.length > 0 && (
+                <div className="flag-reasons">
+                  <strong>Reasons:</strong> {selected.reasons.join(" • ")}
+                </div>
+              )}
 
               <pre className="url-preview" aria-label="Flagged link preview">
                 {selected.url}
@@ -356,10 +468,13 @@ export default function SuspiciousLinks({ links, resetToggle }: Props) {
 
               <div className="modal-actions">
                 <button
+                  ref={closeBtnRef}
                   type="button"
                   className="btn btn-danger"
-                  onClick={onConfirmOpenAnyway}
-                  aria-label="Open anyway"
+                  onClick={() => {
+                    openLink(selected);
+                    closeModals();
+                  }}
                 >
                   Open anyway
                 </button>
@@ -368,17 +483,14 @@ export default function SuspiciousLinks({ links, resetToggle }: Props) {
                   type="button"
                   className="btn btn-secondary"
                   onClick={() => {
-                    // provide safer alternatives
-                    // copy link & close
-                    if (selected) handleCopy(selected.url);
-                    setConfirmOpen(false);
-                    setSelected(null);
+                    handleCopy(selected.url);
+                    closeModals();
                   }}
                 >
-                  Copy link & Close
+                  Copy link &amp; close
                 </button>
 
-                <button type="button" className="btn" onClick={onCloseModals}>
+                <button type="button" className="btn" onClick={closeModals}>
                   Cancel
                 </button>
               </div>

@@ -1348,6 +1348,52 @@ def compute_auth_technical_score(parsed_auth: Dict[str, Any]) -> Dict[str, Any]:
 # ---------------------------------------------------------------------
 # Received chain parsing
 # ---------------------------------------------------------------------
+
+
+def _extract_ip_candidates_from_received_header(raw: str) -> List[str]:
+    """Extract IPv4/IPv6 candidates from a Received header line."""
+    if not raw:
+        return []
+
+    candidates: List[str] = []
+
+    # Prefer bracketed addresses first; these are the most common in SMTP traces.
+    for m in re.finditer(r"\[([0-9A-Fa-f:.]+)\]", raw):
+        value = m.group(1).strip()
+        try:
+            ipaddress.ip_address(value)
+            candidates.append(value)
+        except Exception:
+            continue
+
+    # Bare IPv4 addresses.
+    for m in re.finditer(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", raw):
+        value = m.group(1)
+        try:
+            ipaddress.ip_address(value)
+            candidates.append(value)
+        except Exception:
+            continue
+
+    # Bare IPv6 addresses in the header text.
+    # Keep this intentionally conservative so we do not over-match timestamps or hostnames.
+    for m in re.finditer(r"\b(?:[0-9A-Fa-f]{1,4}:){2,}[0-9A-Fa-f:.]*\b", raw):
+        value = m.group(0)
+        try:
+            ipaddress.ip_address(value)
+            candidates.append(value)
+        except Exception:
+            continue
+
+    seen: Set[str] = set()
+    out: List[str] = []
+    for value in candidates:
+        if value not in seen:
+            seen.add(value)
+            out.append(value)
+    return out
+
+
 def parse_received_headers(received_headers: Sequence[str]) -> Dict[str, Any]:
     hops: List[Dict[str, Any]] = []
     ips_found: List[Dict[str, Any]] = []
@@ -1358,22 +1404,36 @@ def parse_received_headers(received_headers: Sequence[str]) -> Dict[str, Any]:
             m_from = re.search(r"\bfrom\s+([^\s;]+)", raw, flags=re.IGNORECASE)
             if m_from:
                 hop["from"] = m_from.group(1)
+
             m_by = re.search(r"\bby\s+([^\s;]+)", raw, flags=re.IGNORECASE)
             if m_by:
                 hop["by"] = m_by.group(1)
-            m_ip = re.search(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", raw)
-            if m_ip:
-                ip_str = m_ip.group(1)
-                try:
-                    ip_obj = ipaddress.ip_address(ip_str)
-                    hop["ip"] = ip_str
-                    hop["is_private"] = ip_obj.is_private
+
+            ip_candidates = _extract_ip_candidates_from_received_header(raw)
+            if ip_candidates:
+                # Prefer the first globally routable address we see in the hop;
+                # otherwise fall back to the first valid candidate.
+                chosen_ip = None
+                chosen_private = None
+                for ip_str in ip_candidates:
+                    try:
+                        ip_obj = ipaddress.ip_address(ip_str)
+                        if chosen_ip is None:
+                            chosen_ip = ip_str
+                            chosen_private = ip_obj.is_private
+                        if ip_obj.is_global:
+                            chosen_ip = ip_str
+                            chosen_private = ip_obj.is_private
+                            break
+                    except Exception:
+                        continue
+
+                if chosen_ip is not None:
+                    hop["ip"] = chosen_ip
+                    hop["is_private"] = chosen_private
                     ips_found.append(
-                        {"ip": ip_str, "is_private": ip_obj.is_private, "raw": raw}
+                        {"ip": chosen_ip, "is_private": chosen_private, "raw": raw}
                     )
-                except Exception:
-                    hop["ip"] = ip_str
-                    hop["is_private"] = None
         except Exception as e:
             logger.debug("parse_received_headers error on raw=%s: %s", raw, e)
         hops.append(hop)

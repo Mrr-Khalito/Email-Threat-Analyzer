@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useId, useRef, useState } from "react";
 
 type Props = {
   email: string;
@@ -33,7 +33,8 @@ We appreciate your prompt attention.
 Sincerely,
 NorthBridge Financial Security Team`;
 
-const MAX_FILE_BYTES = 1_048_576; // 1MB
+const MAX_FILE_BYTES = 1_048_576; // 1 MB
+const ALLOWED_EXTENSIONS = [".eml", ".txt"];
 
 const EmailInput: React.FC<Props> = ({
   email,
@@ -44,35 +45,28 @@ const EmailInput: React.FC<Props> = ({
   onClear,
   onDownload,
 }) => {
+  const textareaId = useId();
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
   const [fileName, setFileName] = useState<string | null>(null);
   const [fileError, setFileError] = useState<string | null>(null);
 
-  useEffect(() => {
-    // Keyboard shortcut: Ctrl + Enter triggers analyze
-    function handleKey(e: KeyboardEvent) {
-      const isEnter = e.key === "Enter";
-      const ctrlOrCmd = e.ctrlKey || e.metaKey;
-      if (isEnter && ctrlOrCmd && !loading && email.trim()) {
-        e.preventDefault();
-        onAnalyze();
-      }
-    }
-    window.addEventListener("keydown", handleKey);
-    return () => window.removeEventListener("keydown", handleKey);
-  }, [email, loading, onAnalyze]);
-
   const isAllowedFile = (name: string) => {
-    const allowed = [".eml", ".txt"];
     const lower = name.toLowerCase();
-    return allowed.some((ext) => lower.endsWith(ext));
+    return ALLOWED_EXTENSIONS.some((ext) => lower.endsWith(ext));
+  };
+
+  const resetFileInput = () => {
+    if (fileInputRef.current) {
+      fileInputRef.current.value = "";
+    }
   };
 
   const handleFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     setFileError(null);
-    const file = e.target.files?.[0];
 
+    const file = e.target.files?.[0];
     if (!file) {
       setFileName(null);
       return;
@@ -81,69 +75,82 @@ const EmailInput: React.FC<Props> = ({
     if (file.size > MAX_FILE_BYTES) {
       setFileError("File too large (max 1 MB).");
       setFileName(null);
-      if (fileInputRef.current) fileInputRef.current.value = "";
+      resetFileInput();
       return;
     }
 
     if (!isAllowedFile(file.name)) {
       setFileError("Only .eml and .txt files are accepted.");
       setFileName(null);
-      setEmail("");
-      if (fileInputRef.current) fileInputRef.current.value = "";
+      resetFileInput();
       return;
     }
 
-    setFileError(null);
     setFileName(file.name);
 
     const reader = new FileReader();
     reader.onload = (ev) => {
-      const text = String(ev.target?.result || "");
+      const text = String(ev.target?.result ?? "");
       onFileLoaded(text);
-      if (fileInputRef.current) fileInputRef.current.value = "";
+      resetFileInput();
+      textareaRef.current?.focus();
     };
     reader.onerror = () => {
       setFileError("Failed to read file.");
       setFileName(null);
-      if (fileInputRef.current) fileInputRef.current.value = "";
+      resetFileInput();
     };
     reader.readAsText(file);
   };
 
   const handleLoadSample = () => {
     setFileError(null);
-    setFileName(null);
-    setEmail(SAMPLE_EMAIL);
+    setFileName("sample.eml");
+    onFileLoaded(SAMPLE_EMAIL);
+    textareaRef.current?.focus();
   };
 
   const handleClear = () => {
     setEmail("");
     setFileName(null);
     setFileError(null);
-    if (fileInputRef.current) fileInputRef.current.value = "";
+    resetFileInput();
     onClear();
+    textareaRef.current?.focus();
+  };
+
+  const handleShortcut = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    const isEnter = e.key === "Enter";
+    const ctrlOrCmd = e.ctrlKey || e.metaKey;
+
+    if (isEnter && ctrlOrCmd && !loading && email.trim()) {
+      e.preventDefault();
+      onAnalyze();
+    }
   };
 
   return (
     <div className="email-input-container">
       <div className="email-input-top">
-        <label htmlFor="email-textarea" className="email-input-label">
+        <label htmlFor={textareaId} className="email-input-label">
           Paste email (headers + body) or upload{" "}
           <span className="muted">(.eml, .txt)</span>
         </label>
-        <div className="keyboard-hint" aria-hidden>
+        <div className="keyboard-hint" aria-hidden="true">
           Ctrl + Enter to analyze
         </div>
       </div>
 
       <textarea
-        id="email-textarea"
+        id={textareaId}
         ref={textareaRef}
         value={email}
         onChange={(e) => setEmail(e.target.value)}
+        onKeyDown={handleShortcut}
         placeholder="From: example@example.com"
         className="email-textarea"
         aria-label="Email content input"
+        spellCheck={false}
       />
 
       <div className="email-input-actions">
@@ -168,19 +175,20 @@ const EmailInput: React.FC<Props> = ({
             accept=".eml,.txt"
             onChange={handleFile}
             className="file-input"
-            aria-hidden
+            aria-hidden="true"
             tabIndex={-1}
             style={{ display: "none" }}
           />
         </div>
 
         {fileName && (
-          <span className="file-name" title={fileName}>
+          <span className="file-name" title={fileName} aria-live="polite">
             {fileName}
           </span>
         )}
 
         <button
+          type="button"
           onClick={onAnalyze}
           disabled={loading || !email.trim()}
           className="btn-primary"
@@ -191,6 +199,7 @@ const EmailInput: React.FC<Props> = ({
         </button>
 
         <button
+          type="button"
           onClick={handleClear}
           className="btn-secondary"
           title="Clear email input"
@@ -199,6 +208,7 @@ const EmailInput: React.FC<Props> = ({
         </button>
 
         <button
+          type="button"
           onClick={handleLoadSample}
           className="btn-secondary"
           title="Load sample email"
@@ -207,6 +217,7 @@ const EmailInput: React.FC<Props> = ({
         </button>
 
         <button
+          type="button"
           onClick={onDownload}
           disabled={!email.trim()}
           className="btn-success"
@@ -218,7 +229,7 @@ const EmailInput: React.FC<Props> = ({
       </div>
 
       {fileError && (
-        <div role="alert" className="file-error">
+        <div role="alert" className="file-error" aria-live="polite">
           {fileError}
         </div>
       )}

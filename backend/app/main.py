@@ -1,72 +1,122 @@
-# app/main.py
-from fastapi import FastAPI, HTTPException, UploadFile, File
+from __future__ import annotations
+
+import logging
+import os
+from typing import Any, Dict
+
+from fastapi import FastAPI, File, HTTPException, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from typing import Dict
+from pydantic import BaseModel, Field
+
 from app.analyzer import analyze_email
-import traceback
+
+logger = logging.getLogger(__name__)
+
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(1_048_576)))  # 1 MB default
+
+# In development, a permissive CORS policy is convenient.
+# FastAPI/Starlette allow wildcard origins only when credentials are disabled.
+# See docs: allow_credentials=True cannot be combined with wildcard origins.
+ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv(
+        "CORS_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173",
+    ).split(",")
+    if origin.strip()
+]
+
+if not ALLOWED_ORIGINS:
+    ALLOWED_ORIGINS = ["*"]
 
 app = FastAPI(
     title="Email Threat Analyzer API",
-    description="Analyzes emails for phishing and suspicious content",
+    description="Analyzes emails for phishing and suspicious content using rule-based and AI signals.",
     version="1.0.0",
 )
 
-# CORS setup
-origins = [
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
-    "*",
-]
-
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=origins,
-    allow_credentials=True,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
 class EmailRequest(BaseModel):
-    email_text: str
+    email_text: str = Field(
+        ..., min_length=1, description="Raw email text or .eml content"
+    )
 
 
 @app.get("/")
-async def root():
+async def root() -> Dict[str, str]:
     return {"message": "Email Threat Analyzer API is running"}
 
 
+@app.get("/health")
+async def health() -> Dict[str, str]:
+    return {"status": "ok"}
+
+
 @app.post("/analyze")
-async def analyze(request: EmailRequest) -> Dict:
-    email_text = request.email_text.strip()
+async def analyze(request: EmailRequest) -> Dict[str, Any]:
+    email_text = (request.email_text or "").strip()
     if not email_text:
-        raise HTTPException(status_code=400, detail="Email content cannot be empty")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Email content cannot be empty",
+        )
 
     try:
-        result = analyze_email(email_text)
-        return result
-    except Exception as e:
-        print("=== ANALYSIS ERROR ===")
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"Analysis failed: {str(e)}")
+        return analyze_email(email_text)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Email analysis failed")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Analysis failed: {exc}",
+        ) from exc
 
 
 @app.post("/analyze-file")
-async def analyze_file(file: UploadFile = File(...)) -> Dict:
-    if not file.filename.lower().endswith((".txt", ".eml")):
+async def analyze_file(file: UploadFile = File(...)) -> Dict[str, Any]:
+    filename = file.filename or ""
+    if not filename.lower().endswith((".txt", ".eml")):
         raise HTTPException(
-            status_code=400, detail="Only .txt or .eml files are allowed"
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only .txt or .eml files are allowed",
         )
 
     try:
         content_bytes = await file.read()
-        if len(content_bytes) > 1_048_576:  # 1 MB limit
-            raise HTTPException(status_code=400, detail="File too large (max 1MB)")
-        email_text = content_bytes.decode("utf-8", errors="ignore")
-        result = analyze_email(email_text)
-        return result
-    except Exception as e:
-        print("=== FILE ANALYSIS ERROR ===")
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"File analysis failed: {str(e)}")
+        if not content_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Uploaded file is empty",
+            )
+
+        if len(content_bytes) > MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"File too large (max {MAX_UPLOAD_BYTES} bytes)",
+            )
+
+        email_text = content_bytes.decode("utf-8", errors="replace").strip()
+        if not email_text:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Uploaded file did not contain readable email text",
+            )
+
+        return analyze_email(email_text)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("File analysis failed")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"File analysis failed: {exc}",
+        ) from exc

@@ -40,15 +40,14 @@ OTHERS_FILE = BASE_DIR / "others.json"
 DATASETS_FILE = BASE_DIR / "datasets.json"
 
 # Bounded / conservative patterns
-URL_REGEX = re.compile(
-    r"""(?ix)
+URL_REGEX = re.compile(r"""(?ix)
     \bhttps?://[^\s'\"<>()\[\]{}]+
-    """
-)
+    """)
 HREF_RE = re.compile(r'href=[\'"]([^\'"]+)[\'"]', re.IGNORECASE)
 SRC_RE = re.compile(r'src=[\'"]([^\'"]+)[\'"]', re.IGNORECASE)
 INVALID_PERCENT_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
 IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+IPV6_RE = re.compile(r"(?i)\b(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{0,4}\b")
 TAG_RE = re.compile(r"<[^>]+>")
 HIDDEN_STYLE_RE = re.compile(
     r'<([a-z0-9]+)([^>]*style=[\'"][^\'"]*(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0|font-size\s*:\s*0)[^\'"]*[\'"][^>]*)>(.*?)</\1>',
@@ -285,6 +284,19 @@ def _is_ipv4_host(host: str) -> bool:
         return False
 
 
+def _is_ip_host(host: str) -> bool:
+    if not host:
+        return False
+    host = host.strip().strip("[]")
+    if _is_ipv4_host(host):
+        return True
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except Exception:
+        return False
+
+
 def _host_from_url_like(value: str) -> str:
     if not value:
         return ""
@@ -489,13 +501,6 @@ LOOKALIKE_MAP: Dict[str, str] = datasets.lookalike_map
 KEYWORD_GROUPS: Dict[str, List[str]] = datasets.keywords
 KEYWORD_MULTIPLIERS: Dict[str, float] = datasets.keyword_multipliers
 
-# Backward-compatible aliases
-parse_auth_results = None
-extract_links = None
-flag_suspicious_links = None
-has_suspicious_tld = None
-is_blacklisted_domain = None
-
 
 # ---------------------------------------------------------------------
 # Domain / URL normalization
@@ -566,7 +571,7 @@ def is_ip_url(url: str) -> bool:
         host = parsed.hostname or _host_from_url_like(url)
     except Exception:
         host = _host_from_url_like(url)
-    return _is_ipv4_host(host)
+    return _is_ip_host(host)
 
 
 def is_plain_http(url: str) -> bool:
@@ -1068,6 +1073,25 @@ def parse_received_headers(received_headers: List[str]) -> Dict[str, Any]:
     hops: List[Dict[str, Any]] = []
     ips_found: List[Dict[str, Any]] = []
 
+    def _find_ip_candidates(raw_line: str) -> List[str]:
+        candidates = []
+        if not raw_line:
+            return candidates
+        candidates.extend(IPV4_RE.findall(raw_line))
+        for m in IPV6_RE.finditer(raw_line):
+            ip_txt = m.group(0).strip("[]")
+            if ":" in ip_txt:
+                candidates.append(ip_txt)
+        # de-duplicate while preserving order
+        out: List[str] = []
+        seen: Set[str] = set()
+        for ip_str in candidates:
+            ip_str = ip_str.strip("[]")
+            if ip_str and ip_str not in seen:
+                seen.add(ip_str)
+                out.append(ip_str)
+        return out
+
     for raw in received_headers or []:
         hop = {
             "raw": raw,
@@ -1085,9 +1109,8 @@ def parse_received_headers(received_headers: List[str]) -> Dict[str, Any]:
             m_by = re.search(r"\bby\s+([^\s;]+)", raw, flags=re.IGNORECASE)
             if m_by:
                 hop["by"] = m_by.group(1)
-            m_ip = IPV4_RE.search(raw)
-            if m_ip:
-                ip_str = m_ip.group(0)
+
+            for ip_str in _find_ip_candidates(raw):
                 try:
                     ip_obj = ipaddress.ip_address(ip_str)
                     hop["ip"] = ip_str
@@ -1104,7 +1127,7 @@ def parse_received_headers(received_headers: List[str]) -> Dict[str, Any]:
                         }
                     )
                 except Exception:
-                    hop["ip"] = ip_str
+                    continue
         except Exception as exc:
             logger.debug("parse_received_headers error on raw=%s: %s", raw, exc)
         hops.append(hop)
@@ -1778,11 +1801,3 @@ def summarize_email_artifacts(raw_email: bytes) -> Dict[str, Any]:
         "attachments": attachments,
         "qr_risk": qr,
     }
-
-
-# ---------------------------------------------------------------------
-# Public aliases (backward compatibility)
-# ---------------------------------------------------------------------
-flag_suspicious_links = flag_suspicious_links
-has_suspicious_tld = has_suspicious_tld
-is_blacklisted_domain = is_blacklisted_domain
