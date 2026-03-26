@@ -3,8 +3,29 @@ from __future__ import annotations
 import ipaddress
 import logging
 import re
+import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
+
+# -------------------------------------------------------------------
+# CONFIG LOADING (SAFE + PRODUCTION READY)
+# -------------------------------------------------------------------
+
+logger = logging.getLogger(__name__)
+
+DATA_PATH = Path(__file__).resolve().parent / "datasets.json"
+
+try:
+    with open(DATA_PATH, "r", encoding="utf-8") as f:
+        _RAW_DATA = json.load(f)
+        _DATA = _RAW_DATA.get("rules", {})
+except Exception as e:
+    logger.error(f"Failed to load datasets.json: {e}")
+    _DATA = {}
+
+# -------------------------------------------------------------------
+# IMPORTS
+# -------------------------------------------------------------------
 
 from app.nlp_rules import (
     ALL_CATEGORIES,
@@ -12,6 +33,7 @@ from app.nlp_rules import (
     detect_pii_requests,
     flag_suspicious_links,
 )
+
 from app.utils import (
     check_domain_consistency,
     check_header_spoof,
@@ -25,19 +47,18 @@ from app.utils import (
 
 try:
     from app.distilbert_model import get_distilbert_model
-except Exception:  # pragma: no cover - optional at import time
-    get_distilbert_model = None  # type: ignore[assignment]
+except Exception:
+    get_distilbert_model = None  # optional
 
-logger = logging.getLogger(__name__)
+# -------------------------------------------------------------------
+# CONSTANTS
+# -------------------------------------------------------------------
 
 MAX_SCORE = 100
 
-# Hybrid fusion: keep deterministic signals dominant, but let AI contribute strongly.
 RULE_WEIGHT = 0.58
 AI_WEIGHT = 0.42
 
-# Channel weights. Domain is intentionally stronger here because Unicode / homograph
-# spoofing is a key phishing pattern and should not get washed out by generic language.
 COMPOSITE_WEIGHTS = {
     "technical": 0.34,
     "social": 0.29,
@@ -50,205 +71,50 @@ HEADERS_MAX = 25
 ATTACH_MAX = 30
 LINGUISTIC_MAX = 35
 
-HIGH_RISK_EXTENSIONS = {
-    "exe",
-    "dll",
-    "scr",
-    "bat",
-    "cmd",
-    "vbs",
-    "js",
-    "ps1",
-    "apk",
-    "msi",
-    "reg",
-    "jar",
-}
-MACRO_ENABLED_EXTS = {"docm", "xlsm", "pptm"}
-ARCHIVE_EXTS = {"zip", "rar", "7z", "iso", "tar", "gz", "tgz"}
-SAFE_SMALL_EXTS = {"asc", "pem", "pub", "sig", "crt", "cer"}
+# -------------------------------------------------------------------
+# RULES (SAFE EXTRACTION)
+# -------------------------------------------------------------------
 
-SUSPICIOUS_FILENAME_KEYWORDS = {
-    "password",
-    "invoice",
-    "payment",
-    "urgent",
-    "receipt",
-    "statement",
-    "bank",
-    "verification",
-    "tax",
-    "payroll",
-    "payslip",
-    "qr",
-    "scan",
-    "remit",
-    "wire",
-    "beneficiary",
-    "invoice",
-    "document",
-    "secure",
-    "doc",
-    "policy",
-}
 
-AUTHORITY_TITLES = {
-    "ceo",
-    "cfo",
-    "coo",
-    "cio",
-    "cto",
-    "chairman",
-    "chairperson",
-    "president",
-    "vice president",
-    "vp",
-    "director",
-    "executive",
-    "founder",
-    "owner",
-    "manager",
-    "head of",
-    "supervisor",
-    "accounting manager",
-    "finance manager",
-}
+def _set(key: str) -> Set[str]:
+    return set(_DATA.get(key, []))
 
-FINANCIAL_ACTIONS = {
-    "wire",
-    "wire transfer",
-    "bank transfer",
-    "payment",
-    "invoice",
-    "refund",
-    "gift card",
-    "gift cards",
-    "voucher",
-    "payroll",
-    "salary",
-    "beneficiary",
-    "supplier",
-    "remit",
-    "settlement",
-    "purchase order",
-    "authorize",
-    "approval",
-    "approvals",
-    "bank details",
-    "account details",
-    "change of bank",
-    "update payment",
-}
 
-COERCION_PHRASES = {
-    "urgent",
-    "immediately",
-    "asap",
-    "today",
-    "right away",
-    "final notice",
-    "action required",
-    "confidential",
-    "discreet",
-    "private",
-    "do not call",
-    "no call",
-    "keep this private",
-    "need you to",
-    "can you do this",
-    "i need you to",
-    "reply only",
-    "within 24 hours",
-    "within 48 hours",
-}
+def _dict(key: str) -> Dict[str, Any]:
+    return _DATA.get(key, {})
 
-QR_PHRASES = {
-    "qr",
-    "quishing",
-    "scan code",
-    "scan the code",
-    "scan qr",
-    "qr code",
-    "barcode",
-}
 
-DOMAIN_REASON_WEIGHTS: Dict[str, int] = {
-    "blacklisted": 45,
-    "impersonation": 40,
-    "brand_mismatch": 30,
-    "homograph": 35,
-    "mixed_scripts": 35,
-    "punycode_detected": 30,
-    "digit_substitution": 30,
-    "suspicious_domain": 25,
-    "brand_appears_in_domain": 20,
-    "from_replyto_mismatch": 18,
-    "origin_private_ip": 15,
-    "dmarc_header_from_mismatch": 12,
-    "spf_domain_mismatch": 12,
-}
+HIGH_RISK_EXTENSIONS = _set("HIGH_RISK_EXTENSIONS")
+MACRO_ENABLED_EXTS = _set("MACRO_ENABLED_EXTS")
+ARCHIVE_EXTS = _set("ARCHIVE_EXTS")
+SAFE_SMALL_EXTS = _set("SAFE_SMALL_EXTS")
 
-_EVIDENCE_WEIGHTS: Dict[str, float] = {
-    "blacklist": 5.5,
-    "ip": 3.2,
-    "homograph": 4.5,
-    "brand_mismatch": 3.8,
-    "digit_substitution": 2.8,
-    "short": 2.2,
-    "suspicious_tld": 1.6,
-    "suspicious_keyword": 1.2,
-    "qr": 3.0,
-    "other_suspicious": 0.9,
-}
+SUSPICIOUS_FILENAME_KEYWORDS = _set("SUSPICIOUS_FILENAME_KEYWORDS")
+AUTHORITY_TITLES = _set("AUTHORITY_TITLES")
+FINANCIAL_ACTIONS = _set("FINANCIAL_ACTIONS")
+COERCION_PHRASES = _set("COERCION_PHRASES")
+QR_PHRASES = _set("QR_PHRASES")
 
-_EVIDENCE_SCALES: Dict[str, int] = {
-    "blacklist": 1,
-    "ip": 2,
-    "homograph": 2,
-    "brand_mismatch": 2,
-    "digit_substitution": 3,
-    "short": 3,
-    "suspicious_tld": 4,
-    "suspicious_keyword": 6,
-    "qr": 2,
-    "other_suspicious": 6,
-}
+DOMAIN_REASON_WEIGHTS = _dict("DOMAIN_REASON_WEIGHTS")
+_EVIDENCE_WEIGHTS = _dict("EVIDENCE_WEIGHTS")
+_EVIDENCE_SCALES = _dict("EVIDENCE_SCALES")
+TAG_WEIGHTS = _dict("TAG_WEIGHTS")
 
-TAG_WEIGHTS: Dict[str, int] = {
-    "blacklist": 100,
-    "blacklisted": 100,
-    "ip": 90,
-    "ip_address": 90,
-    "homograph": 88,
-    "homograph_brand": 88,
-    "mixed_scripts": 88,
-    "punycode": 82,
-    "punycode_detected": 82,
-    "digit_substitution": 74,
-    "impersonation": 78,
-    "brand_impostor": 78,
-    "brand_dash_impostor": 72,
-    "brand_mismatch": 68,
-    "link_brand_mismatch": 68,
-    "brand_appears": 40,
-    "brand_stuffing": 55,
-    "short": 50,
-    "shortener": 50,
-    "http": 38,
-    "plain_http": 38,
-    "tld": 30,
-    "suspicious_tld": 30,
-    "suspicious_keyword": 30,
-    "dashy": 25,
-    "weird_dash_pattern": 25,
-    "session": 15,
-    "suspicious_domain": 45,
-    "qr": 60,
-    "qr_phishing": 82,
-    "obfuscated": 40,
-    "lookalike": 52,
-    "brand_appears_in_domain": 40,
-}
+# -------------------------------------------------------------------
+# VALIDATION (VERY IMPORTANT)
+# -------------------------------------------------------------------
+
+REQUIRED_KEYS = [
+    "HIGH_RISK_EXTENSIONS",
+    "SUSPICIOUS_FILENAME_KEYWORDS",
+    "DOMAIN_REASON_WEIGHTS",
+    "EVIDENCE_WEIGHTS",
+    "TAG_WEIGHTS",
+]
+
+for key in REQUIRED_KEYS:
+    if key not in _DATA:
+        logger.warning(f"[CONFIG WARNING] Missing key in datasets.json: {key}")
 
 
 def clamp_score(score: float) -> int:
