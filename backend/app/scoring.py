@@ -11,9 +11,10 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 logger = logging.getLogger(__name__)
 
 DATA_PATH = Path(__file__).resolve().parent.parent / "data" / "datasets.json"
+
 MAX_SCORE = 100
 
-# Compatibility constants retained for downstream code.
+# Legacy constants kept only for compatibility/readability.
 RULE_WEIGHT = 0.58
 AI_WEIGHT = 0.42
 
@@ -41,6 +42,10 @@ except Exception as e:
     logger.error("Failed to load datasets.json: %s", e)
     _DATA = {}
 
+# -------------------------------------------------------------------
+# IMPORTS
+# -------------------------------------------------------------------
+
 from app.nlp_rules import (  # noqa: E402
     ALL_CATEGORIES,
     compute_nlp_score,
@@ -59,6 +64,10 @@ from app.utils import (  # noqa: E402
     normalize_url,
 )
 
+# -------------------------------------------------------------------
+# OPTIONAL DISTILBERT IMPORT
+# -------------------------------------------------------------------
+
 
 @lru_cache(maxsize=1)
 def _get_distilbert_model_loader():
@@ -72,7 +81,7 @@ def _get_distilbert_model_loader():
 
 
 # -------------------------------------------------------------------
-# DATA HELPERS
+# DATA ACCESS HELPERS
 # -------------------------------------------------------------------
 
 
@@ -139,13 +148,6 @@ def _safe_int(value: Any, default: int = 0) -> int:
         return default
 
 
-def _safe_float(value: Any, default: float = 0.0) -> float:
-    try:
-        return float(value)
-    except Exception:
-        return default
-
-
 def _dedupe_preserve_order(items: List[str]) -> List[str]:
     seen: Set[str] = set()
     result: List[str] = []
@@ -183,6 +185,14 @@ def _extract_reason_items(domain_mismatches: List[Dict[str, Any]]) -> Set[str]:
     return reasons
 
 
+def _score_tags(tags: List[str]) -> int:
+    total = 0
+    for raw in tags:
+        tag = _normalize_tag(raw)
+        total += _safe_int(TAG_WEIGHTS.get(tag, 12), 12)
+    return min(total, MAX_SCORE)
+
+
 def _keyword_hits(text: str, keywords: Set[str]) -> int:
     text_l = text.lower()
     return sum(1 for kw in keywords if kw in text_l)
@@ -212,34 +222,8 @@ def _looks_like_unicode_domain(text: str) -> bool:
             host = candidate
         if any(ord(ch) > 127 for ch in host):
             return True
+
     return False
-
-
-def _safe_context_score(text: str) -> int:
-    """A small negative adjustment for clearly benign operational/test language."""
-    t = (text or "").lower()
-    benign_markers = [
-        r"\bsafe synthetic test\b",
-        r"\btest message\b",
-        r"\bno action is required\b",
-        r"\bno action required\b",
-        r"\bfor testing only\b",
-        r"\bparser\b",
-        r"\brobustness\b",
-        r"\bsample\b",
-        r"\bexample\b",
-        r"\bharness\b",
-        r"\bdevelopment\b",
-        r"\bstaging\b",
-    ]
-    hits = sum(1 for pat in benign_markers if re.search(pat, t, flags=re.IGNORECASE))
-    if hits >= 3:
-        return -12
-    if hits == 2:
-        return -8
-    if hits == 1:
-        return -4
-    return 0
 
 
 def _qr_signal_score(
@@ -261,9 +245,7 @@ def _qr_signal_score(
         score = max(score, 72)
 
     if re.search(r"\bscan\b", text_l, flags=re.IGNORECASE) and re.search(
-        r"\b(link|login|verify|invoice|payment|account)\b",
-        text_l,
-        flags=re.IGNORECASE,
+        r"\b(link|login|verify|invoice|payment|account)\b", text_l, flags=re.IGNORECASE
     ):
         score = max(score, 62)
 
@@ -276,6 +258,7 @@ def _qr_signal_score(
                     score = max(score, 80)
             else:
                 filename = str(att or "")
+
             lower_name = filename.lower()
             if "qr" in lower_name or "scan" in lower_name or "barcode" in lower_name:
                 score = max(score, 68)
@@ -289,20 +272,16 @@ def _qr_signal_score(
     return clamp_score(score)
 
 
-def _score_tags(tags: List[str]) -> int:
-    total = 0
-    for raw in tags:
-        tag = _normalize_tag(raw)
-        total += _safe_int(TAG_WEIGHTS.get(tag, 12), 12)
-    return min(total, MAX_SCORE)
-
-
 # -------------------------------------------------------------------
-# AI NORMALIZATION / PREDICTION
+# AI NORMALIZATION
 # -------------------------------------------------------------------
 
 
 def _normalize_ai_prediction(prediction: Any) -> Dict[str, Any]:
+    """
+    Normalize model output into a stable shape:
+    score is always 0.0-1.0 probability of phishing.
+    """
     if not isinstance(prediction, dict):
         return {
             "source": "distilbert",
@@ -316,16 +295,23 @@ def _normalize_ai_prediction(prediction: Any) -> Dict[str, Any]:
     score_raw = prediction.get("score", prediction.get("ai_score", 0.0))
     confidence_raw = prediction.get("confidence", score_raw)
 
-    score_f = _safe_float(score_raw, 0.0)
-    confidence_f = _safe_float(confidence_raw, score_f)
+    try:
+        score_f = float(score_raw)
+    except Exception:
+        score_f = 0.0
+
+    try:
+        confidence_f = float(confidence_raw)
+    except Exception:
+        confidence_f = score_f
 
     if score_f > 1.0:
-        score_f /= 100.0
+        score_f = score_f / 100.0
     if confidence_f > 1.0:
-        confidence_f /= 100.0
+        confidence_f = confidence_f / 100.0
 
-    score_f = _clamp01(score_f)
-    confidence_f = _clamp01(confidence_f)
+    score_f = max(0.0, min(score_f, 1.0))
+    confidence_f = max(0.0, min(confidence_f, 1.0))
 
     label = _safe_lower(
         prediction.get("label") or prediction.get("prediction") or "unknown"
@@ -337,8 +323,15 @@ def _normalize_ai_prediction(prediction: Any) -> Dict[str, Any]:
     if not isinstance(raw_probs, dict):
         raw_probs = {"legit": round(1.0 - score_f, 4), "phishing": round(score_f, 4)}
     else:
-        legit_f = _safe_float(raw_probs.get("legit"), 1.0 - score_f)
-        phish_f = _safe_float(raw_probs.get("phishing"), score_f)
+        legit_p = raw_probs.get("legit")
+        phish_p = raw_probs.get("phishing")
+
+        try:
+            legit_f = float(legit_p) if legit_p is not None else 1.0 - score_f
+            phish_f = float(phish_p) if phish_p is not None else score_f
+        except Exception:
+            legit_f, phish_f = 1.0 - score_f, score_f
+
         raw_probs = {
             "legit": round(max(0.0, min(legit_f, 1.0)), 4),
             "phishing": round(max(0.0, min(phish_f, 1.0)), 4),
@@ -359,6 +352,7 @@ def _normalize_ai_prediction(prediction: Any) -> Dict[str, Any]:
 
     if "debug" in prediction:
         normalized["debug"] = prediction["debug"]
+
     return normalized
 
 
@@ -367,6 +361,7 @@ def compute_ai_prediction(
     ai_prediction: Optional[Dict[str, Any]] = None,
     include_debug: bool = False,
 ) -> Dict[str, Any]:
+
     if ai_prediction is not None:
         pred = _normalize_ai_prediction(ai_prediction)
         if include_debug and "debug" not in pred:
@@ -558,14 +553,16 @@ def compute_technical_score(
                 evidence_sets["other_suspicious"].add(domain)
 
     raw_total = 0.0
-    total_weight = sum(_EVIDENCE_WEIGHTS.values()) or 1.0
+    total_weight = sum(_EVIDENCE_WEIGHTS.values())
 
     for key, weight in _EVIDENCE_WEIGHTS.items():
         count = len(evidence_sets.get(key, set()))
         scale = max(1, _EVIDENCE_SCALES.get(key, 3))
         raw_total += (min(count, scale) / float(scale)) * weight
 
-    technical_score = (raw_total / float(total_weight)) * 100.0
+    technical_score = (
+        (raw_total / float(total_weight)) * 100.0 if total_weight > 0 else 0.0
+    )
     flags = {
         "ip_count": len(evidence_sets["ip"]),
         "short_count": len(evidence_sets["short"]),
@@ -829,9 +826,6 @@ def compute_social_score(
     ):
         score += 20
 
-    # Benign context dampener: only applies when the email reads like a safe test / internal check.
-    score += _safe_context_score(email_text)
-
     qr_score = _qr_signal_score(email_text)
     if qr_score >= 60:
         score = max(score, qr_score)
@@ -945,6 +939,7 @@ def _adaptive_fusion_weights(
         tech_flags.get("qr_count", 0) > 0,
     ]
     layer_depth = sum(1 for bit in evidence_bits if bit) / float(len(evidence_bits))
+
     agreement = 1.0 - abs(rule_norm - ai_norm)
 
     tech_pressure = 0.0
@@ -954,26 +949,21 @@ def _adaptive_fusion_weights(
     tech_pressure += min(0.03, 0.01 * tech_flags.get("short_count", 0))
     tech_pressure += min(0.03, 0.01 * tech_flags.get("qr_count", 0))
 
-    # Rule signals should dominate when the AI is unavailable or low-confidence.
-    rule_weight = (
-        0.34
-        + (0.40 * rule_norm)
-        + (0.12 * layer_depth)
-        + (0.14 * agreement)
-        + tech_pressure
-    )
-    ai_weight = 0.20 + (0.40 * ai_conf_norm) + (0.16 * agreement) + (0.08 * ai_norm)
+    rule_weight = 0.22 + (0.46 * rule_norm) + (0.18 * layer_depth) + (0.14 * agreement)
+    ai_weight = 0.16 + (0.58 * ai_conf_norm) + (0.16 * agreement) + (0.10 * ai_norm)
+
+    rule_weight += tech_pressure
 
     if auth.get("fail_count", 0) >= 2:
-        rule_weight += 0.10
+        rule_weight += 0.12
     if auth.get("fail_count", 0) >= 3:
-        rule_weight += 0.06
+        rule_weight += 0.08
 
     if domain_reason_set:
-        rule_weight += 0.05
+        rule_weight += 0.08
 
     if max_link_score >= 95 or attachment_score >= 80 or authority_score >= 80:
-        rule_weight += 0.05
+        rule_weight += 0.06
 
     if ai_score_percent == 0 and ai_confidence == 0:
         ai_weight = 0.0
@@ -982,11 +972,17 @@ def _adaptive_fusion_weights(
     elif ai_confidence < 40:
         ai_weight *= 0.55
 
+    if ai_label := "":
+        pass
+
     if rule_composite >= 80 and ai_score_percent < 40 and ai_confidence < 50:
         rule_weight += 0.08
 
     if ai_score_percent >= 80 and ai_confidence >= 70 and rule_composite < 35:
-        ai_weight += 0.12
+        ai_weight += 0.18
+
+    if ai_confidence >= 85 and ai_score_percent >= 80 and rule_composite >= 55:
+        ai_weight += 0.10
 
     total = rule_weight + ai_weight
     if total <= 0:
@@ -1050,7 +1046,6 @@ def _build_fusion_boosts(
     fused = fused_base
 
     agreement = weight_details["agreement"]
-
     if rule_composite >= 85 and ai_score_percent >= 70:
         fused = max(
             fused, min(100, int(round((rule_composite + ai_score_percent) / 2.0)) + 5)
@@ -1256,14 +1251,6 @@ def compute_composite_score(
     social = clamp_score(social_score)
     domain_score_percent = clamp_score(domain_penalty_total)
 
-    # Reduce overly sharp penalties for clearly benign test/staging messages.
-    if (
-        _safe_context_score(email_text) < 0
-        and not domain_mismatches
-        and auth["fail_count"] == 0
-    ):
-        domain_score_percent = max(0, domain_score_percent - 4)
-
     if unicode_domain_signal:
         domain_score_percent = max(domain_score_percent, 72)
 
@@ -1283,9 +1270,9 @@ def compute_composite_score(
         ai_prediction=ai_prediction,
         include_debug=include_ai_debug,
     )
-    ai_score_percent = clamp_score(_safe_float(ai_pred.get("score", 0.0)) * 100.0)
+    ai_score_percent = clamp_score(float(ai_pred.get("score", 0.0)) * 100.0)
     ai_label = _safe_lower(ai_pred.get("label", "unknown"))
-    ai_confidence = clamp_score(_safe_float(ai_pred.get("confidence", 0.0)) * 100.0)
+    ai_confidence = clamp_score(float(ai_pred.get("confidence", 0.0)) * 100.0)
 
     final_composite, fusion_details = _build_fusion_boosts(
         rule_composite,
@@ -1305,6 +1292,7 @@ def compute_composite_score(
         "base_fused", clamp_score((rule_composite + ai_score_percent) / 2.0)
     )
 
+    # Label composite
     if final_composite >= 85:
         risk_label = "Critical"
     elif final_composite >= 65:
@@ -1316,6 +1304,7 @@ def compute_composite_score(
     else:
         risk_label = "Safe"
 
+    # Extra safety bump when strong AI and rules disagree in a dangerous direction.
     if ai_score_percent >= 80 and rule_composite < 35 and ai_confidence >= 70:
         risk_label = "High" if final_composite >= 55 else risk_label
 

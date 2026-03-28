@@ -19,18 +19,14 @@ const normalizeScore = (value?: number | null): number | null => {
     return null;
   }
 
-  if (value >= 0 && value <= 1) {
-    return clampPercent(value * 100);
-  }
-
   return clampPercent(value);
 };
 
 const scoreLabelFromValue = (score: number): string => {
-  if (score >= 80) return "Critical";
-  if (score >= 60) return "High";
-  if (score >= 30) return "Medium";
-  if (score > 0) return "Low";
+  if (score >= 85) return "Critical";
+  if (score >= 65) return "High";
+  if (score >= 35) return "Medium";
+  if (score >= 5) return "Low";
   return "Safe";
 };
 

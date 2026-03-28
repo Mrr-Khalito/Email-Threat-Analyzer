@@ -250,6 +250,8 @@ def _label_from_score(score: int) -> str:
         return "High"
     if score >= 35:
         return "Medium"
+    if score >= 5:
+        return "Low"
     return "Safe"
 
 
@@ -274,27 +276,16 @@ def _extract_visible_and_hidden_html(html: str) -> Tuple[str, List[str]]:
     return visible, _unique_preserve(hidden + regex_hidden)
 
 
-# ---------------------------------------------------------------------
-# Header extraction
-# ---------------------------------------------------------------------
-
-
 def extract_email_headers(email_text: str) -> Dict[str, Any]:
     """
     Parse standard headers using the email package first, with regex fallback.
-    Returns both legacy keys and the newer keys needed by scoring.py.
     """
     out: Dict[str, Any] = {
         "from": None,
-        "from_header": None,
         "replyTo": None,
-        "reply_to": None,
-        "reply_to_header": None,
         "subject": None,
         "auth_results": "",
-        "auth_results_header": "",
         "received": [],
-        "received_headers": [],
         "message_id": None,
         "date": None,
     }
@@ -304,10 +295,7 @@ def extract_email_headers(email_text: str) -> Dict[str, Any]:
     try:
         msg = _parse_message(email_text)
         out["from"] = msg.get("From")
-        out["from_header"] = out["from"]
         out["replyTo"] = msg.get("Reply-To")
-        out["reply_to"] = out["replyTo"]
-        out["reply_to_header"] = out["replyTo"]
         out["subject"] = msg.get("Subject")
         out["message_id"] = msg.get("Message-ID")
         out["date"] = msg.get("Date")
@@ -317,12 +305,9 @@ def extract_email_headers(email_text: str) -> Dict[str, Any]:
             out["auth_results"] = " ; ".join(
                 v.strip() for v in auth_values if v and v.strip()
             )
-            out["auth_results_header"] = out["auth_results"]
 
         received_values = msg.get_all("Received", []) or []
-        received_list = [v.strip() for v in received_values if v and v.strip()]
-        out["received"] = received_list
-        out["received_headers"] = received_list
+        out["received"] = [v.strip() for v in received_values if v and v.strip()]
         return out
     except Exception:
         pass
@@ -344,28 +329,16 @@ def extract_email_headers(email_text: str) -> Dict[str, Any]:
         if matches:
             out[key] = matches[0].strip()
 
-    out["from_header"] = out["from"]
-    out["reply_to"] = out["replyTo"]
-    out["reply_to_header"] = out["replyTo"]
-
     auth_matches = patterns["auth_results"].findall(email_text)
     if auth_matches:
         out["auth_results"] = " ; ".join(
             m.strip() for m in auth_matches if m and m.strip()
         )
-        out["auth_results_header"] = out["auth_results"]
 
-    received_list = [
+    out["received"] = [
         r.strip() for r in patterns["received"].findall(email_text) if r and r.strip()
     ]
-    out["received"] = received_list
-    out["received_headers"] = received_list
     return out
-
-
-# ---------------------------------------------------------------------
-# Body / content analysis
-# ---------------------------------------------------------------------
 
 
 def extract_body_content(msg: Message) -> Dict[str, Any]:
@@ -501,11 +474,6 @@ def analyze_email_content(
     }
 
 
-# ---------------------------------------------------------------------
-# Attachment extraction
-# ---------------------------------------------------------------------
-
-
 def extract_attachments_from_text(email_text: str) -> Optional[List[Dict[str, Any]]]:
     if not email_text:
         return None
@@ -567,10 +535,6 @@ def extract_attachments_from_text(email_text: str) -> Optional[List[Dict[str, An
                     or "attachment",
                     "sha256": att.get("sha256"),
                     "md5": att.get("md5"),
-                    "qr_phishing_risk": bool(
-                        ("qr" in filename_lower or "scan" in filename_lower)
-                        and ("image/" in content_type.lower() or is_archive or is_macro)
-                    ),
                 }
             )
     except Exception:
@@ -579,11 +543,6 @@ def extract_attachments_from_text(email_text: str) -> Optional[List[Dict[str, An
 
     attachments = _dedupe_dicts(attachments, "filename")
     return attachments or None
-
-
-# ---------------------------------------------------------------------
-# Link enrichment / risks
-# ---------------------------------------------------------------------
 
 
 def enrich_links(
@@ -688,11 +647,6 @@ def compute_link_risks(
 
     results.sort(key=lambda x: x["risk_score"], reverse=True)
     return results
-
-
-# ---------------------------------------------------------------------
-# Recommendations
-# ---------------------------------------------------------------------
 
 
 def generate_recommendations(
@@ -971,11 +925,6 @@ def generate_recommendations(
     return dedupe_and_limit(recs)
 
 
-# ---------------------------------------------------------------------
-# Internal helpers for report blocks
-# ---------------------------------------------------------------------
-
-
 def _call_header_spoof(
     from_header: Optional[str],
     reply_to_header: Optional[str],
@@ -993,7 +942,7 @@ def _call_header_spoof(
 
 
 def _extract_sender_domain(headers: Dict[str, Any]) -> Optional[str]:
-    sender = headers.get("from") or headers.get("from_header")
+    sender = headers.get("from")
     try:
         return get_domain_from_email(sender)
     except Exception:
@@ -1004,7 +953,7 @@ def _build_message_block(headers: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "subject": headers.get("subject"),
         "from": headers.get("from"),
-        "reply_to": headers.get("replyTo") or headers.get("reply_to"),
+        "reply_to": headers.get("replyTo"),
         "message_id": headers.get("message_id"),
         "date": _normalize_email_date(headers.get("date")),
     }
@@ -1113,11 +1062,6 @@ def _build_debug_block(
     }
 
 
-# ---------------------------------------------------------------------
-# Main pipeline
-# ---------------------------------------------------------------------
-
-
 def analyze_email(email_text: str, include_ai_debug: bool = False) -> Dict[str, Any]:
     """
     Full pipeline:
@@ -1173,7 +1117,6 @@ def analyze_email(email_text: str, include_ai_debug: bool = False) -> Dict[str, 
         get_brand_for_domain(domain_brand_source) if domain_brand_source else None
     )
 
-    # Compute once here and pass it into scoring.py so the scorer can reuse it directly.
     ai_prediction = compute_ai_prediction(
         email_text=ai_text, include_debug=include_ai_debug
     )
@@ -1184,10 +1127,9 @@ def analyze_email(email_text: str, include_ai_debug: bool = False) -> Dict[str, 
         sender_email=sender_email,
         attachments=attachments,
         from_header=headers.get("from"),
-        reply_to_header=headers.get("replyTo") or headers.get("reply_to"),
-        auth_results_header=headers.get("auth_results")
-        or headers.get("auth_results_header"),
-        received_headers=headers.get("received") or headers.get("received_headers"),
+        reply_to_header=headers.get("replyTo"),
+        auth_results_header=headers.get("auth_results"),
+        received_headers=headers.get("received"),
         ai_prediction=ai_prediction,
         ai_text=ai_text,
         include_ai_debug=include_ai_debug,
@@ -1209,9 +1151,9 @@ def analyze_email(email_text: str, include_ai_debug: bool = False) -> Dict[str, 
 
     header_spoof = _call_header_spoof(
         headers.get("from"),
-        headers.get("replyTo") or headers.get("reply_to"),
-        headers.get("auth_results") or headers.get("auth_results_header") or "",
-        headers.get("received") or headers.get("received_headers") or [],
+        headers.get("replyTo"),
+        headers.get("auth_results") or "",
+        headers.get("received") or [],
     )
 
     suspicious_words = _unique_str_list(scores.get("matched_phrases", []) or [])
@@ -1266,22 +1208,6 @@ def analyze_email(email_text: str, include_ai_debug: bool = False) -> Dict[str, 
             domain_check=domain_check,
             content_analysis=content_analysis,
         )
-
-    # Helpful for callers that want the exact scorer inputs without re-deriving them.
-    report["scoring_inputs"] = {
-        "email_text": email_text,
-        "all_links": all_links,
-        "sender_email": sender_email,
-        "attachments": attachments,
-        "from_header": headers.get("from"),
-        "reply_to_header": headers.get("replyTo") or headers.get("reply_to"),
-        "auth_results_header": headers.get("auth_results")
-        or headers.get("auth_results_header"),
-        "received_headers": headers.get("received")
-        or headers.get("received_headers")
-        or [],
-        "ai_text": ai_text,
-    }
 
     return report
 
