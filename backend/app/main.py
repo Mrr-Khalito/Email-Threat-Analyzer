@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+from contextlib import asynccontextmanager
 from typing import Any, Dict
 
 from fastapi import FastAPI, File, HTTPException, UploadFile, status
@@ -9,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from app.analyzer import analyze_email
+from app.distilbert_model import initialize_distilbert_model
 
 logger = logging.getLogger(__name__)
 
@@ -29,10 +31,31 @@ ALLOWED_ORIGINS = [
 if not ALLOWED_ORIGINS:
     ALLOWED_ORIGINS = ["*"]
 
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    logger.info("Starting Email Threat Analyzer backend...")
+
+    # Force model initialization at backend startup, not on first request.
+    model = initialize_distilbert_model(verbose=True, warmup=True)
+    app.state.distilbert_model = model
+    app.state.model_ready = model is not None
+
+    if app.state.model_ready:
+        logger.info("DistilBERT model preloaded and ready.")
+    else:
+        logger.warning("DistilBERT model did not initialize successfully.")
+
+    yield
+
+    logger.info("Shutting down Email Threat Analyzer backend...")
+
+
 app = FastAPI(
     title="Email Threat Analyzer API",
     description="Analyzes emails for phishing and suspicious content using rule-based and AI signals.",
     version="1.0.0",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
@@ -56,8 +79,14 @@ async def root() -> Dict[str, str]:
 
 
 @app.get("/health")
-async def health() -> Dict[str, str]:
-    return {"status": "ok"}
+async def health() -> Dict[str, Any]:
+    model = getattr(app.state, "distilbert_model", None)
+    return {
+        "status": "ok",
+        "model_ready": bool(getattr(app.state, "model_ready", False)),
+        "model_path": str(model.model_path) if model is not None else None,
+        "device": str(model.device) if model is not None else None,
+    }
 
 
 @app.post("/analyze")

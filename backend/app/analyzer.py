@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import logging
 import re
+import uuid
+from datetime import datetime, timezone
 from email import message_from_string
 from email.message import Message
 from email.policy import default as email_policy
+from email.utils import parsedate_to_datetime
 from html import unescape
 from html.parser import HTMLParser
-from tokenize import String
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from app.nlp_rules import (
@@ -44,7 +46,7 @@ logger = logging.getLogger(__name__)
 
 MAX_MIME_PARTS = 250
 MAX_SUGGESTION_INPUT_LINKS = 50
-MAX_SUGGESTIONS_DEFAULT = 8
+MAX_RECOMMENDATIONS_DEFAULT = 5
 SMALL_FILE_BYTES = 10 * 1024
 LARGE_FILE_BYTES = 10 * 1024 * 1024
 
@@ -90,23 +92,6 @@ _STYLE_HIDDEN_RE = re.compile(
 )
 _TAG_STRIP_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"\s+")
-_COMMON_HEADERS = (
-    "from:",
-    "reply-to:",
-    "subject:",
-    "to:",
-    "cc:",
-    "bcc:",
-    "date:",
-    "sent:",
-    "received:",
-    "mime-version:",
-    "content-type:",
-    "content-transfer-encoding:",
-    "message-id:",
-    "return-path:",
-    "delivered-to:",
-)
 _SIGNATURE_MARKERS = (
     "--",
     "__",
@@ -120,8 +105,28 @@ _SIGNATURE_MARKERS = (
 )
 
 
+def _utc_now_iso() -> str:
+    return (
+        datetime.now(timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
 def _safe_lower(value: Any) -> str:
     return str(value or "").strip().lower()
+
+
+def _safe_str(value: Any) -> str:
+    return str(value or "").strip()
+
+
+def _coerce_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except Exception:
+        return default
 
 
 def _unique_preserve(seq: List[Any]) -> List[Any]:
@@ -132,6 +137,11 @@ def _unique_preserve(seq: List[Any]) -> List[Any]:
             seen.add(item)
             out.append(item)
     return out
+
+
+def _unique_str_list(items: List[Any]) -> List[str]:
+    cleaned = [_safe_str(item) for item in items if _safe_str(item)]
+    return _unique_preserve(cleaned)
 
 
 def _dedupe_dicts(items: List[Dict[str, Any]], key: str) -> List[Dict[str, Any]]:
@@ -152,11 +162,27 @@ def _strip_html_tags(html: str) -> str:
     return text.strip()
 
 
+def _normalize_email_date(date_value: Any) -> Optional[str]:
+    raw = _safe_str(date_value)
+    if not raw:
+        return None
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt is None:
+            return raw
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (
+            dt.astimezone(timezone.utc)
+            .replace(microsecond=0)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+    except Exception:
+        return raw
+
+
 class _VisibleTextExtractor(HTMLParser):
-    """
-    Extract visible text while preserving hidden text as a separate signal.
-    HTMLParser is tolerant of invalid markup and is appropriate for email HTML.
-    """
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -218,24 +244,19 @@ def _safe_get_content(part: Message) -> Optional[str]:
 
 
 def _label_from_score(score: int) -> str:
-    if score >= 80:
+    if score >= 85:
         return "Critical"
-    if score >= 60:
+    if score >= 65:
         return "High"
-    if score >= 30:
+    if score >= 35:
         return "Medium"
-    return "Low"
-
-
-def _normalize_filename(fn: str) -> str:
-    return re.sub(r"[^a-z0-9._-]", "", (fn or "").lower())
+    return "Safe"
 
 
 def _extract_visible_and_hidden_html(html: str) -> Tuple[str, List[str]]:
     extractor = _VisibleTextExtractor()
     visible, hidden = extractor.extract(html or "")
 
-    # Regex fallback for hidden containers in malformed HTML.
     regex_hidden: List[str] = []
     html = html or ""
     for m in re.finditer(
@@ -256,7 +277,6 @@ def _extract_visible_and_hidden_html(html: str) -> Tuple[str, List[str]]:
 def extract_email_headers(email_text: str) -> Dict[str, Any]:
     """
     Parse standard headers using the email package first, with regex fallback.
-    The email package understands MIME structures and respects explicit policy.
     """
     out: Dict[str, Any] = {
         "from": None,
@@ -339,6 +359,7 @@ def extract_body_content(msg: Message) -> Dict[str, Any]:
                 payload = _safe_get_content(part)
                 if not isinstance(payload, str):
                     continue
+
                 payload = payload.strip()
                 if not payload:
                     continue
@@ -370,9 +391,7 @@ def extract_body_content(msg: Message) -> Dict[str, Any]:
 
     plain_text = "\n".join(p for p in plain_parts if p).strip()
     html_visible_text = "\n".join(_strip_html_tags(h) for h in html_parts if h).strip()
-    hidden_html_texts = [
-        h for h in _unique_preserve([x for x in hidden_html_texts if x]) if h
-    ]
+    hidden_html_texts = _unique_preserve([x for x in hidden_html_texts if x])
 
     return {
         "plain_text": plain_text,
@@ -443,12 +462,11 @@ def analyze_email_content(
     return {
         "plain_text_length": len(plain_text),
         "html_visible_text_length": len(html_visible_text),
-        "hidden_html_texts": hidden_html_texts,
         "hidden_html_detected": hidden_signal,
         "plain_mentions_qr": plain_mentions_qr,
         "html_mentions_qr": html_mentions_qr,
         "hidden_mentions_qr": hidden_contains_qr,
-        "inline_images": inline_images,
+        "inline_image_count": len(inline_images),
         "quishing_risk": quishing_risk,
         "quishing_hints": _unique_preserve(image_hints),
     }
@@ -475,7 +493,7 @@ def extract_attachments_from_text(email_text: str) -> Optional[List[Dict[str, An
                 else:
                     size_label = f"{size_bytes} bytes"
 
-            normalized = _normalize_filename(filename)
+            normalized = re.sub(r"[^a-z0-9._-]", "", (filename or "").lower())
             exts = [e for e in normalized.split(".") if e]
             file_ext = exts[-1] if exts else "unknown"
 
@@ -629,7 +647,7 @@ def compute_link_risks(
     return results
 
 
-def generate_suggestions(
+def generate_recommendations(
     risk_score: int,
     risk_label: str,
     headers: Dict[str, Optional[str]],
@@ -639,7 +657,7 @@ def generate_suggestions(
     domain_check: Optional[Dict[str, Any]] = None,
     header_spoof: Optional[Dict[str, Any]] = None,
     content_analysis: Optional[Dict[str, Any]] = None,
-    max_suggestions: int = 5,
+    max_recommendations: int = MAX_RECOMMENDATIONS_DEFAULT,
 ) -> List[str]:
     domain_check = domain_check or {}
     header_spoof = header_spoof or {}
@@ -656,16 +674,15 @@ def generate_suggestions(
         return f"ℹ Info: {message}"
 
     def add(level: str, message: str) -> None:
-        message = str(message).strip()
-        if not message:
-            return
-        recs.append(fmt(level, message))
+        message = _safe_str(message)
+        if message:
+            recs.append(fmt(level, message))
 
     def header_value(*keys: str) -> str:
         for key in keys:
             value = headers.get(key)
             if value:
-                return str(value).strip()
+                return _safe_str(value)
         return ""
 
     def dedupe_and_limit(items: List[str]) -> List[str]:
@@ -679,7 +696,7 @@ def generate_suggestions(
             out.append(item)
         severity_rank = {"🚨": 0, "⚠": 1, "ℹ": 2}
         out.sort(key=lambda x: (severity_rank.get(x[:1], 3), x))
-        return out[:max_suggestions]
+        return out[:max_recommendations]
 
     # Clean no-risk case
     if risk_score == 0:
@@ -730,7 +747,7 @@ def generate_suggestions(
                 )
             ]
 
-    # Header spoofing
+    # Header / sender consistency
     sender = header_value("from", "From")
     reply_to = header_value("replyTo", "reply-to", "Reply-To")
     if sender and reply_to and sender != reply_to:
@@ -746,7 +763,7 @@ def generate_suggestions(
 
         for m in mismatches[:5]:
             reason = _safe_lower(m.get("reason", "mismatch"))
-            link = str(m.get("link", "")).strip()
+            link = _safe_str(m.get("link"))
 
             if reason == "blacklisted":
                 if link:
@@ -820,21 +837,16 @@ def generate_suggestions(
         add(
             "info", "Quarantine or delete the message and await guidance from security."
         )
-    elif risk_label_norm == "medium":
+    elif risk_label_norm in {"medium"}:
         add(
             "warning",
             "Exercise caution. Verify the sender through a trusted channel before acting.",
         )
         add("info", "If unsure, forward the message to security for review.")
-    elif risk_label_norm == "low":
-        add(
-            "info",
-            "Minor indicators were detected. Review carefully before taking action.",
-        )
     else:
         add("info", "No strong automated threat indicators were detected.")
 
-    # Link-level enrichment with reduced noise
+    # Link-level guidance with reduced noise
     ip_seen = False
     http_seen = False
     short_seen = False
@@ -844,7 +856,7 @@ def generate_suggestions(
     brand_impostor_seen = False
 
     for link_obj in (enriched_links or [])[:MAX_SUGGESTION_INPUT_LINKS]:
-        url = str(link_obj.get("url", "")).strip()
+        url = _safe_str(link_obj.get("url"))
         tags = {_safe_lower(t) for t in (link_obj.get("tags") or [])}
         reasons = {_safe_lower(r) for r in (link_obj.get("reasons") or [])}
 
@@ -899,7 +911,7 @@ def generate_suggestions(
     high_risk_keywords = {"password", "login", "verify", "credentials", "bank"}
     matched_tokens: Set[str] = set()
     for phrase in suspicious_words or []:
-        for token in re.findall(r"[a-zA-Z0-9]+", str(phrase).lower()):
+        for token in re.findall(r"[a-zA-Z0-9]+", _safe_str(phrase).lower()):
             matched_tokens.add(token)
 
     if matched_tokens & high_risk_keywords:
@@ -927,12 +939,137 @@ def _call_header_spoof(
         return {}
 
 
+def _extract_sender_domain(headers: Dict[str, Any]) -> Optional[str]:
+    sender = headers.get("from")
+    try:
+        return get_domain_from_email(sender)
+    except Exception:
+        return None
+
+
+def _build_message_block(headers: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "subject": headers.get("subject"),
+        "from": headers.get("from"),
+        "reply_to": headers.get("replyTo"),
+        "message_id": headers.get("message_id"),
+        "date": _normalize_email_date(headers.get("date")),
+    }
+
+
+def _build_scores_block(scores: Dict[str, Any]) -> Dict[str, Any]:
+    breakdown = scores.get("score_breakdown", {}) if isinstance(scores, dict) else {}
+    weights = breakdown.get("weights", {}) if isinstance(breakdown, dict) else {}
+
+    overall = _coerce_int(scores.get("composite", scores.get("risk_score", 0)))
+    components = {
+        "technical": _coerce_int(scores.get("technical", 0)),
+        "linguistic": _coerce_int(scores.get("linguistic", 0)),
+        "social_engineering": _coerce_int(scores.get("social", 0)),
+        "domain": _coerce_int(scores.get("domain_score", 0)),
+        "ai": _coerce_int(scores.get("ai_score", 0)),
+    }
+
+    # Support both the new adaptive keys and the legacy frontend keys.
+    rule_weight = float(weights.get("rule_weight", weights.get("rules", 0.0)) or 0.0)
+    ai_weight = float(weights.get("ai_weight", weights.get("ai", 0.0)) or 0.0)
+
+    clean_weights = {
+        "rules": rule_weight,
+        "ai": ai_weight,
+        "rule_weight": rule_weight,
+        "ai_weight": ai_weight,
+        "agreement": float(weights.get("agreement", 0.0) or 0.0),
+        "layer_depth": float(weights.get("layer_depth", 0.0) or 0.0),
+    }
+
+    return {
+        "overall": overall,
+        "components": components,
+        "weights": clean_weights,
+    }
+
+
+def _build_header_spoofing_block(
+    header_spoof: Dict[str, Any],
+    headers: Dict[str, Any],
+) -> Dict[str, Any]:
+    sender_domain = (
+        header_spoof.get("from_domain") or _extract_sender_domain(headers) or None
+    )
+    reply_to_domain = header_spoof.get("reply_to_domain") or None
+    if not reply_to_domain and headers.get("replyTo"):
+        try:
+            reply_to_domain = get_domain_from_email(headers.get("replyTo"))
+        except Exception:
+            reply_to_domain = None
+
+    return {
+        "is_spoofed": bool(header_spoof.get("is_spoofed", False)),
+        "sender_domain": sender_domain,
+        "reply_to_domain": reply_to_domain,
+        "flags": _unique_str_list(header_spoof.get("flags", []) or []),
+        "reasons": _unique_str_list(header_spoof.get("reasons", []) or []),
+    }
+
+
+def _build_content_signal_block(content_analysis: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "plain_text_length": _coerce_int(content_analysis.get("plain_text_length", 0)),
+        "html_visible_text_length": _coerce_int(
+            content_analysis.get("html_visible_text_length", 0)
+        ),
+        "hidden_html_detected": bool(
+            content_analysis.get("hidden_html_detected", False)
+        ),
+        "quishing_risk": bool(content_analysis.get("quishing_risk", False)),
+        "plain_mentions_qr": bool(content_analysis.get("plain_mentions_qr", False)),
+        "html_mentions_qr": bool(content_analysis.get("html_mentions_qr", False)),
+        "hidden_mentions_qr": bool(content_analysis.get("hidden_mentions_qr", False)),
+        "inline_image_count": _coerce_int(
+            content_analysis.get("inline_image_count", 0)
+        ),
+        "quishing_hints": _unique_str_list(
+            content_analysis.get("quishing_hints", []) or []
+        ),
+    }
+
+
+def _build_debug_block(
+    *,
+    headers: Dict[str, Any],
+    body: Dict[str, Any],
+    all_links: List[str],
+    attachments: List[Dict[str, Any]],
+    ai_prediction: Dict[str, Any],
+    scores: Dict[str, Any],
+    header_spoof: Dict[str, Any],
+    domain_check: Dict[str, Any],
+    content_analysis: Dict[str, Any],
+) -> Dict[str, Any]:
+    return {
+        "headers": headers,
+        "body": body,
+        "all_links": all_links,
+        "attachments": attachments,
+        "ai_prediction": ai_prediction,
+        "scores_raw": scores,
+        "header_spoof_raw": header_spoof,
+        "domain_check": domain_check,
+        "content_analysis_raw": content_analysis,
+    }
+
+
 def analyze_email(email_text: str, include_ai_debug: bool = False) -> Dict[str, Any]:
     """
     Full pipeline:
-    parse -> extract features -> AI prediction -> fusion scoring -> suggestions
+    parse -> extract features -> AI prediction -> fusion scoring -> clean report
     """
     email_text = email_text or ""
+
+    analysis_id = str(uuid.uuid4())
+    analyzed_at = _utc_now_iso()
+
     headers = extract_email_headers(email_text)
     msg = _parse_message(email_text)
     body = extract_body_content(msg)
@@ -973,7 +1110,7 @@ def analyze_email(email_text: str, include_ai_debug: bool = False) -> Dict[str, 
     attachments = extract_attachments_from_text(email_text) or []
     sender_email = headers.get("from")
 
-    domain_brand_source = get_domain_from_email(sender_email)
+    domain_brand_source = _extract_sender_domain(headers)
     sender_brand = (
         get_brand_for_domain(domain_brand_source) if domain_brand_source else None
     )
@@ -996,7 +1133,7 @@ def analyze_email(email_text: str, include_ai_debug: bool = False) -> Dict[str, 
         include_ai_debug=include_ai_debug,
     )
 
-    composite_score = int(scores.get("composite", 0) or 0)
+    composite_score = _coerce_int(scores.get("composite", 0))
     risk_label = str(scores.get("risk_label") or _label_from_score(composite_score))
 
     flagged_links = set(scores.get("flagged_links", []) or [])
@@ -1017,9 +1154,9 @@ def analyze_email(email_text: str, include_ai_debug: bool = False) -> Dict[str, 
         headers.get("received") or [],
     )
 
-    suspicious_words = scores.get("matched_phrases", []) or []
+    suspicious_words = _unique_str_list(scores.get("matched_phrases", []) or [])
 
-    suggestions = generate_suggestions(
+    recommendations = generate_recommendations(
         risk_score=composite_score,
         risk_label=risk_label,
         headers=headers,
@@ -1029,33 +1166,48 @@ def analyze_email(email_text: str, include_ai_debug: bool = False) -> Dict[str, 
         domain_check=domain_check,
         header_spoof=header_spoof,
         content_analysis=content_analysis,
-        max_suggestions=MAX_SUGGESTIONS_DEFAULT,
+        max_recommendations=MAX_RECOMMENDATIONS_DEFAULT,
     )
 
-    return {
-        "headers": headers,
-        "body": body,
-        "content_analysis": content_analysis,
-        "all_links": all_links,
-        "suspicious_links": enriched,
-        "link_risks": link_risks,
-        "attachments": attachments,
-        "ai_prediction": ai_prediction,
-        "scores": scores,
-        "technical": int(scores.get("technical", 0) or 0),
-        "linguistic": int(scores.get("linguistic", 0) or 0),
-        "social": int(scores.get("social", 0) or 0),
-        "domain_score": int(scores.get("domain_score", 0) or 0),
-        "rule_composite": int(
-            scores.get("rule_composite", scores.get("composite", 0)) or 0
-        ),
-        "risk_score": composite_score,
-        "risk_label": risk_label,
-        "header_spoof": header_spoof,
-        "suggestions": suggestions,
-        "summary": f"Email risk assessed as {risk_label}",
-        "sender_brand": sender_brand,
+    message_block = _build_message_block(headers)
+    scores_block = _build_scores_block(scores)
+    spoofing_block = _build_header_spoofing_block(header_spoof, headers)
+    content_block = _build_content_signal_block(content_analysis)
+
+    report: Dict[str, Any] = {
+        "analysis_id": analysis_id,
+        "analyzed_at": analyzed_at,
+        "message": message_block,
+        "verdict": {
+            "label": risk_label,
+            "score": composite_score,
+            "summary": f"Email risk assessed as {risk_label}",
+        },
+        "scores": scores_block,
+        "signals": {
+            "suspicious_links": link_risks,
+            "matched_phrases": suspicious_words,
+            "suspicious_words": suspicious_words,
+            "header_spoofing": spoofing_block,
+            "content_analysis": content_block,
+        },
+        "recommendations": recommendations,
     }
+
+    if include_ai_debug:
+        report["debug"] = _build_debug_block(
+            headers=headers,
+            body=body,
+            all_links=all_links,
+            attachments=attachments,
+            ai_prediction=ai_prediction,
+            scores=scores,
+            header_spoof=header_spoof,
+            domain_check=domain_check,
+            content_analysis=content_analysis,
+        )
+
+    return report
 
 
 __all__ = [
@@ -1066,5 +1218,5 @@ __all__ = [
     "extract_attachments_from_text",
     "extract_body_content",
     "extract_email_headers",
-    "generate_suggestions",
+    "generate_recommendations",
 ]

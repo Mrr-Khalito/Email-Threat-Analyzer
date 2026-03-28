@@ -50,7 +50,7 @@ logger = logging.getLogger(__name__)
 BASE_DIR = Path(__file__).resolve().parent.parent / "data"
 DOMAIN_BLACKLIST_FILE = BASE_DIR / "domains.json"
 
-# Optional helpers from app.utils. If absent, local fallbacks are used.
+
 try:
     from app.utils import extract_links_from_html as _utils_extract_links_from_html  # type: ignore
 except Exception:

@@ -33,7 +33,7 @@ We appreciate your prompt attention.
 Sincerely,
 NorthBridge Financial Security Team`;
 
-const MAX_FILE_BYTES = 1_048_576; // 1 MB
+const MAX_FILE_BYTES = 5_242_880; // 5 MB
 const ALLOWED_EXTENSIONS = [".eml", ".txt"];
 
 const EmailInput: React.FC<Props> = ({

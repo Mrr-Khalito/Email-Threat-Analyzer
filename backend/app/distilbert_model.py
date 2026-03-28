@@ -4,7 +4,6 @@ import logging
 import os
 import re
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 
@@ -14,14 +13,8 @@ from transformers import AutoModelForSequenceClassification, AutoTokenizer
 logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).resolve().parent
-
-MODEL_PATH_CANDIDATES = [
-    (BASE_DIR / ".." / "distliBERT" / "model").resolve(),
-]
-
-ENV_MODEL_PATH = os.getenv("DISTILBERT_MODEL_PATH")
-if ENV_MODEL_PATH:
-    MODEL_PATH_CANDIDATES.insert(0, Path(ENV_MODEL_PATH).expanduser().resolve())
+DEFAULT_MAX_LENGTH = 512
+DEFAULT_PHISHING_THRESHOLD = 0.50
 
 COMMON_HEADERS = (
     "from:",
@@ -60,8 +53,65 @@ QUOTE_MARKERS = (
     "original message",
 )
 
-DEFAULT_MAX_LENGTH = 512
-DEFAULT_PHISHING_THRESHOLD = 0.50
+_model_instance: Optional["DistilBERTModel"] = None
+
+
+def _dedupe_paths(paths: List[Path]) -> List[Path]:
+    out: List[Path] = []
+    seen: set[str] = set()
+    for p in paths:
+        key = str(p.resolve()) if p.exists() else str(p)
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
+
+
+def _candidate_model_paths() -> List[Path]:
+
+    env_path = os.getenv("DISTILBERT_MODEL_PATH")
+    candidates: List[Path] = []
+
+    if env_path:
+        candidates.append(Path(env_path).expanduser())
+
+    candidates.extend(
+        [
+            BASE_DIR.parent / "distliBERT" / "model",
+            BASE_DIR.parent / "distilBERT" / "model",
+            Path.cwd() / "distliBERT" / "model",
+            Path.cwd() / "distilBERT" / "model",
+        ]
+    )
+
+    return _dedupe_paths([p.resolve() for p in candidates])
+
+
+def _looks_like_model_dir(path: Path) -> bool:
+    if not path.exists() or not path.is_dir():
+        return False
+
+    required = (path / "config.json").exists()
+    tokenizer_present = any(
+        (path / name).exists()
+        for name in (
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "vocab.txt",
+            "special_tokens_map.json",
+        )
+    )
+    model_present = any(
+        (path / name).exists()
+        for name in (
+            "model.safetensors",
+            "pytorch_model.bin",
+            "tf_model.h5",
+            "flax_model.msgpack",
+        )
+    )
+
+    return required and (tokenizer_present or model_present)
 
 
 @dataclass
@@ -89,46 +139,57 @@ class DistilBertPrediction:
 
 
 class DistilBERTModel:
-
     def __init__(self) -> None:
         self.model_path = self._resolve_model_path()
         if self.model_path is None:
+            checked = "\n".join(f"- {p}" for p in _candidate_model_paths())
             raise FileNotFoundError(
-                "DistilBERT model path not found. Checked:\n"
-                + "\n".join(f"- {p}" for p in MODEL_PATH_CANDIDATES)
+                "DistilBERT model path not found.\nChecked paths:\n" + checked
             )
 
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.threshold = DEFAULT_PHISHING_THRESHOLD
 
         logger.info("Loading DistilBERT model from %s", self.model_path)
         logger.info("Using device: %s", self.device)
 
-        self.tokenizer = AutoTokenizer.from_pretrained(self.model_path)
-        self.model = AutoModelForSequenceClassification.from_pretrained(self.model_path)
+        # Faster and more memory-friendly loading.
+        self.tokenizer = AutoTokenizer.from_pretrained(
+            str(self.model_path),
+            local_files_only=True,
+            use_fast=True,
+        )
+        self.model = AutoModelForSequenceClassification.from_pretrained(
+            str(self.model_path),
+            local_files_only=True,
+            low_cpu_mem_usage=True,
+        )
+
         self.model.to(self.device)
         self.model.eval()
 
         self.max_length = self._get_max_length()
         self.id2label = self._get_id2label()
         self.phishing_label_id, self.legit_label_id = self._resolve_label_ids()
-        self.threshold = DEFAULT_PHISHING_THRESHOLD
 
-        logger.info("DistilBERT loaded successfully")
-        logger.info("Max token length: %s", self.max_length)
-        logger.info("Resolved label map: %s", self.id2label)
+        msg = (
+            f"[DistilBERT] Model initialized successfully | "
+            f"path={self.model_path} | device={self.device} | "
+            f"max_length={self.max_length} | labels={self.id2label}"
+        )
+        logger.info(msg)
+        print(msg)
 
     def _resolve_model_path(self) -> Optional[Path]:
-        for candidate in MODEL_PATH_CANDIDATES:
-            if candidate.exists() and candidate.is_dir():
+        for candidate in _candidate_model_paths():
+            if _looks_like_model_dir(candidate):
                 return candidate
         return None
 
     def _get_max_length(self) -> int:
         candidate = getattr(self.tokenizer, "model_max_length", DEFAULT_MAX_LENGTH)
-
         if not isinstance(candidate, int) or candidate <= 0 or candidate > 10000:
             candidate = DEFAULT_MAX_LENGTH
-
         return min(candidate, DEFAULT_MAX_LENGTH)
 
     def _get_id2label(self) -> Dict[int, str]:
@@ -144,8 +205,7 @@ class DistilBERTModel:
         label2id = getattr(self.model.config, "label2id", {}) or {}
         for label, idx in label2id.items():
             try:
-                int_idx = int(idx)
-                out.setdefault(int_idx, str(label).strip().lower())
+                out.setdefault(int(idx), str(label).strip().lower())
             except Exception:
                 continue
 
@@ -170,8 +230,8 @@ class DistilBERTModel:
         if phishing_candidates and legit_candidates:
             return phishing_candidates[0], legit_candidates[0]
 
-        # Common binary fallback: class 1 = phishing, class 0 = legit.
         if getattr(self.model.config, "num_labels", 2) == 2:
+            # Common binary fallback: class 1 = phishing, class 0 = benign.
             return 1, 0
 
         return None, None
@@ -179,7 +239,6 @@ class DistilBERTModel:
     def _coerce_text(
         self, text: Union[str, bytes, Mapping[str, Any], Sequence[Any]]
     ) -> str:
-
         if text is None:
             return ""
 
@@ -192,16 +251,15 @@ class DistilBERTModel:
         if isinstance(text, Mapping):
             parts: List[str] = []
 
+            headers = text.get("headers")
+            if isinstance(headers, str) and headers.strip():
+                parts.append(headers.strip())
+
             for key in ("subject", "body", "text", "content", "message"):
                 value = text.get(key)
                 if isinstance(value, str) and value.strip():
                     parts.append(value.strip())
 
-            headers = text.get("headers")
-            if isinstance(headers, str) and headers.strip():
-                parts.insert(0, headers.strip())
-
-            # Fallback: concatenate any other string values only if nothing useful was found.
             if not parts:
                 for value in text.values():
                     if isinstance(value, str) and value.strip():
@@ -216,7 +274,6 @@ class DistilBERTModel:
         return str(text)
 
     def _normalize_text(self, text: str) -> str:
-
         text = text.replace("\r\n", "\n").replace("\r", "\n")
 
         kept_lines: List[str] = []
@@ -233,11 +290,9 @@ class DistilBERTModel:
 
             lower = line.lower()
 
-            # Skip the common header block only while we are still at the top of the email.
             if in_headers and re.match(r"^[A-Za-z0-9-]+:\s", line):
                 if any(lower.startswith(prefix) for prefix in COMMON_HEADERS):
                     continue
-                # An unknown header-like line is safer to skip only if it appears before body.
                 continue
 
             in_headers = False
@@ -250,7 +305,6 @@ class DistilBERTModel:
                 continue
 
             if any(lower.startswith(marker) for marker in QUOTE_MARKERS):
-                # Stop at quoted reply markers once the actual reply begins.
                 if seen_body_content:
                     break
 
@@ -262,7 +316,7 @@ class DistilBERTModel:
 
         cleaned = " ".join(kept_lines)
 
-        # Replace high-signal entities with placeholders rather than deleting them.
+        # Preserve high-signal entities as placeholders rather than deleting them.
         cleaned = re.sub(
             r"https?://\S+|www\.\S+", " [URL] ", cleaned, flags=re.IGNORECASE
         )
@@ -274,7 +328,6 @@ class DistilBERTModel:
         return cleaned
 
     def _chunk_text(self, text: str) -> List[str]:
-
         encoding = self.tokenizer(
             text,
             truncation=True,
@@ -307,7 +360,6 @@ class DistilBERTModel:
 
         num_labels = logits.shape[-1]
 
-        # Binary single-logit case.
         if num_labels == 1:
             return float(torch.sigmoid(logits[0, 0]).item())
 
@@ -329,7 +381,6 @@ class DistilBERTModel:
             max_length=self.max_length,
             padding=True,
         )
-
         batch = {k: v.to(self.device) for k, v in batch.items()}
 
         with torch.inference_mode():
@@ -337,12 +388,21 @@ class DistilBERTModel:
 
         return self._phishing_probability_from_logits(outputs.logits)
 
+    def _empty_result(self, reason: str) -> Dict[str, Any]:
+        return {
+            "source": "distilbert",
+            "label": "unknown",
+            "score": 0.0,
+            "confidence": 0.0,
+            "raw_probs": {"legit": 0.0, "phishing": 0.0},
+            "reasons": [reason],
+        }
+
     def predict(
         self,
         text: Union[str, bytes, Mapping[str, Any], Sequence[Any]],
         include_debug: bool = False,
     ) -> Dict[str, Any]:
-
         raw_text = self._coerce_text(text)
         if not isinstance(raw_text, str):
             result = self._empty_result("Input could not be converted to text.")
@@ -383,8 +443,7 @@ class DistilBERTModel:
                 }
             return result
 
-        # Conservative aggregation for phishing detection:
-        # max captures the strongest phishing signal across the email.
+        # Conservative aggregation: if any chunk looks phishing-like, keep the strongest signal.
         final_phishing_prob = max(phishing_probs)
         final_label = "phishing" if final_phishing_prob >= self.threshold else "legit"
         final_confidence = (
@@ -425,41 +484,64 @@ class DistilBERTModel:
 
         return result
 
-    def _empty_result(self, reason: str) -> Dict[str, Any]:
-        return {
-            "source": "distilbert",
-            "label": "unknown",
-            "score": 0.0,
-            "confidence": 0.0,
-            "raw_probs": {"legit": 0.0, "phishing": 0.0},
-            "reasons": [reason],
-        }
-
     def predict_proba(
         self, text: Union[str, bytes, Mapping[str, Any], Sequence[Any]]
     ) -> float:
-
         return float(self.predict(text)["score"])
 
 
-@lru_cache(maxsize=1)
 def get_distilbert_model() -> DistilBERTModel:
 
-    return DistilBERTModel()
+    global _model_instance
+    if _model_instance is None:
+        _model_instance = DistilBERTModel()
+    return _model_instance
+
+
+def initialize_distilbert_model(
+    verbose: bool = True, warmup: bool = True
+) -> Optional[DistilBERTModel]:
+
+    try:
+        model = get_distilbert_model()
+
+        if warmup:
+            try:
+                # Small warm-up to initialize the model path, tokenizer, and inference path.
+                model.predict("Warm-up email: please verify your account.")
+            except Exception as warm_exc:
+                logger.warning("DistilBERT warm-up failed: %s", warm_exc)
+
+        if verbose:
+            print(
+                f"[DistilBERT] Initialization complete. "
+                f"Model is live at: {model.model_path}"
+            )
+
+        return model
+    except Exception as exc:
+        msg = f"[DistilBERT] Initialization failed: {exc}"
+        logger.exception(msg)
+        if verbose:
+            print(msg)
+        return None
 
 
 def predict_phishing(
     text: Union[str, bytes, Mapping[str, Any], Sequence[Any]],
     include_debug: bool = False,
 ) -> Dict[str, Any]:
+    model = get_distilbert_model()
+    return model.predict(text, include_debug=include_debug)
 
-    return get_distilbert_model().predict(text, include_debug=include_debug)
 
+model_instance: Optional[DistilBERTModel] = None
 
-# Backward-friendly module-level instance.
-# Prefer get_distilbert_model() in the app code, but this remains available
-# if you already reference model_instance elsewhere.
-try:
-    model_instance = get_distilbert_model()
-except Exception:
-    model_instance = None
+__all__ = [
+    "DistilBERTModel",
+    "DistilBertPrediction",
+    "get_distilbert_model",
+    "initialize_distilbert_model",
+    "predict_phishing",
+    "model_instance",
+]
