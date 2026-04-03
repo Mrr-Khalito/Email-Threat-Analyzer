@@ -1,5 +1,3 @@
-# app/utils.py
-
 from __future__ import annotations
 
 import email
@@ -10,6 +8,7 @@ import logging
 import math
 import re
 import unicodedata
+from dataclasses import dataclass
 from email import policy
 from email.parser import BytesParser
 from functools import lru_cache
@@ -23,7 +22,7 @@ from urllib.parse import unquote, urlparse, urlsplit, urlunsplit
 logger = logging.getLogger(__name__)
 
 try:
-    import tldextract
+    import tldextract  # type: ignore
 
     _HAVE_TLDEXTRACT = True
 except Exception:
@@ -49,12 +48,21 @@ INVALID_PERCENT_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
 IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 IPV6_RE = re.compile(r"(?i)\b(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{0,4}\b")
 TAG_RE = re.compile(r"<[^>]+>")
-HIDDEN_STYLE_RE = re.compile(
-    r'<([a-z0-9]+)([^>]*style=[\'"][^\'"]*(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0|font-size\s*:\s*0)[^\'"]*[\'"][^>]*)>(.*?)</\1>',
-    re.IGNORECASE | re.DOTALL,
-)
+STYLE_HIDDEN_TOKEN_RE = re.compile(r"""(?ix)
+    (?:display\s*:\s*none)
+    |(?:visibility\s*:\s*hidden)
+    |(?:opacity\s*:\s*0(?:\b|\.))
+    |(?:font-size\s*:\s*0(?:\b|\.))
+    |(?:max-height\s*:\s*0(?:\b|\.))
+    |(?:max-width\s*:\s*0(?:\b|\.))
+    |(?:left\s*:\s*-\d{2,}px)
+    |(?:top\s*:\s*-\d{2,}px)
+    |(?:clip\s*:\s*rect\s*\(\s*0)
+    |(?:clip-path\s*:\s*inset\s*\(\s*100%)
+    """)
 
 SAFE_HTTP_DEFAULTS = {"accounts.google.com", "login.microsoftonline.com"}
+GENERIC_TRACKING_PIXEL_DIMENSIONS = {(1, 1), (1, 2), (2, 1)}
 
 
 # ---------------------------------------------------------------------
@@ -266,9 +274,11 @@ def _replace_lookalikes_cached(s: str) -> str:
             out = out.replace("rn", "m").replace("vv", "w")
     except Exception:
         pass
-    for k in sorted(LOOKALIKE_MAP.keys(), key=lambda x: -len(x)):
-        if k and k in out:
-            out = out.replace(k, LOOKALIKE_MAP[k])
+    mapping = globals().get("LOOKALIKE_MAP", {})
+    if isinstance(mapping, dict):
+        for k in sorted(mapping.keys(), key=lambda x: -len(x)):
+            if k and k in out:
+                out = out.replace(k, mapping[k])
     return out
 
 
@@ -327,6 +337,84 @@ def _brand_candidates(brand: str) -> List[str]:
         brand_norm.replace("-", ""),
         _replace_lookalikes_cached(brand_norm),
     ]
+
+
+def _safe_text_length(text: str) -> int:
+    return len(re.sub(r"\s+", "", text or ""))
+
+
+def _text_entropy(text: str) -> float:
+    text = text or ""
+    if not text:
+        return 0.0
+    counts: Dict[str, int] = {}
+    for ch in text:
+        counts[ch] = counts.get(ch, 0) + 1
+    total = len(text)
+    ent = 0.0
+    for c in counts.values():
+        p = c / total
+        ent -= p * math.log2(p)
+    return round(ent, 4)
+
+
+def _contains_url(text: str) -> bool:
+    return bool(
+        URL_REGEX.search(text or "")
+        or re.search(r"(?i)\b(?:https?://|www\.)\S+", text or "")
+    )
+
+
+def _contains_form_control(text: str) -> bool:
+    return bool(
+        re.search(r"(?i)<\s*(?:input|button|form|select|textarea)\b", text or "")
+    )
+
+
+def _looks_like_obfuscated_text(text: str) -> bool:
+    compact = re.sub(r"\s+", "", text or "")
+    if not compact:
+        return False
+    if len(compact) < 30:
+        return False
+    alpha_num = sum(ch.isalnum() for ch in compact)
+    if alpha_num / max(1, len(compact)) < 0.7:
+        return False
+    if _text_entropy(compact) >= 4.2:
+        return True
+    return bool(re.search(r"[A-Za-z0-9]{18,}", compact))
+
+
+def _normalize_attr_map(attrs: List[Tuple[str, Optional[str]]]) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for k, v in attrs or []:
+        if k:
+            out[k.lower()] = v or ""
+    return out
+
+
+def _parse_style_tokens(style: str) -> Set[str]:
+    if not style:
+        return set()
+    tokens: Set[str] = set()
+    s = style.lower()
+    for pattern in (
+        "display:none",
+        "visibility:hidden",
+        "opacity:0",
+        "font-size:0",
+        "max-height:0",
+        "max-width:0",
+        "left:-",
+        "top:-",
+        "clip:rect(0",
+        "clip-path:inset(100%",
+    ):
+        if pattern in s.replace(" ", ""):
+            tokens.add(pattern)
+    if STYLE_HIDDEN_TOKEN_RE.search(style):
+        tokens.add("hidden_style")
+    return tokens
 
 
 # ---------------------------------------------------------------------
@@ -584,7 +672,7 @@ def is_shortener(url: str) -> bool:
         return True
     parts = get_domain_parts(domain)
     root = parts.get("root") or domain
-    return root in SHORTENER_DOMAINS
+    return bool(root and root in SHORTENER_DOMAINS)
 
 
 def is_domain_whitelisted(domain: Optional[str]) -> bool:
@@ -722,19 +810,6 @@ def analyze_url_features(url: str, brand: Optional[str] = None) -> Dict[str, Any
     query = parsed.query or ""
     labels = [lbl for lbl in (host_norm or "").split(".") if lbl]
 
-    def entropy(s: str) -> float:
-        if not s:
-            return 0.0
-        counts: Dict[str, int] = {}
-        for ch in s:
-            counts[ch] = counts.get(ch, 0) + 1
-        total = len(s)
-        ent = 0.0
-        for c in counts.values():
-            p = c / total
-            ent -= p * math.log2(p)
-        return round(ent, 4)
-
     similarity = compute_brand_similarity_score(host_norm, brand) if brand else None
 
     return {
@@ -748,14 +823,14 @@ def analyze_url_features(url: str, brand: Optional[str] = None) -> Dict[str, Any
         "subdomain_depth": (
             0
             if not host_parts.get("subdomain")
-            else len(host_parts["subdomain"].split("."))
+            else len(str(host_parts["subdomain"]).split("."))
         ),
         "url_length": len(raw),
         "host_length": len(host_norm or ""),
         "path_length": len(path),
         "query_length": len(query),
         "label_count": len(labels),
-        "entropy": entropy(raw),
+        "entropy": _text_entropy(raw),
         "digit_count": sum(ch.isdigit() for ch in raw),
         "hyphen_count": raw.count("-"),
         "percent_count": raw.count("%"),
@@ -1082,7 +1157,6 @@ def parse_received_headers(received_headers: List[str]) -> Dict[str, Any]:
             ip_txt = m.group(0).strip("[]")
             if ":" in ip_txt:
                 candidates.append(ip_txt)
-        # de-duplicate while preserving order
         out: List[str] = []
         seen: Set[str] = set()
         for ip_str in candidates:
@@ -1144,23 +1218,254 @@ def parse_received_headers(received_headers: List[str]) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------
-# Email body / HTML extraction
+# HTML / email body extraction
 # ---------------------------------------------------------------------
+class _HTMLVisibilityExtractor(HTMLParser):
+    """
+    Lightweight HTML parser that separates visible text from suspicious hidden text.
+    It is intentionally conservative: hidden text is only marked suspicious when
+    it is actually likely to be used for obfuscation/phishing.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.visible_parts: List[str] = []
+        self.hidden_parts: List[str] = []
+        self.hidden_reasons: List[Dict[str, Any]] = []
+        self.comments: List[str] = []
+        self.inline_image_count = 0
+        self.remote_image_count = 0
+        self.link_hrefs: List[str] = []
+        self._hidden_stack: List[Dict[str, Any]] = []
+        self._skip_depth = 0  # script/style/template/noscript
+        self._current_tag: Optional[str] = None
+
+    def _in_hidden_context(self) -> bool:
+        return bool(self._hidden_stack or self._skip_depth)
+
+    def _push_hidden(self, reason: Dict[str, Any]) -> None:
+        self._hidden_stack.append(reason)
+
+    def _pop_hidden(self, tag: str) -> None:
+        for idx in range(len(self._hidden_stack) - 1, -1, -1):
+            if self._hidden_stack[idx].get("tag") == tag:
+                self._hidden_stack.pop(idx)
+                break
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        tag = (tag or "").lower()
+        self._current_tag = tag
+        attr_map = _normalize_attr_map(attrs)
+
+        if tag in {"script", "style", "template", "noscript"}:
+            self._skip_depth += 1
+            return
+
+        style_tokens = _parse_style_tokens(attr_map.get("style", ""))
+        hidden_reason: Optional[Dict[str, Any]] = None
+
+        if attr_map.get("hidden") is not None:
+            hidden_reason = {"tag": tag, "reason": "hidden_attr"}
+        elif attr_map.get("aria-hidden", "").lower() == "true":
+            hidden_reason = {"tag": tag, "reason": "aria_hidden"}
+        elif attr_map.get("type", "").lower() == "hidden":
+            hidden_reason = {"tag": tag, "reason": "hidden_input"}
+        elif style_tokens:
+            hidden_reason = {
+                "tag": tag,
+                "reason": "css_hidden",
+                "style_tokens": sorted(style_tokens),
+            }
+
+        if hidden_reason:
+            self._push_hidden(hidden_reason)
+
+        if tag == "img":
+            src = attr_map.get("src", "")
+            if src.startswith("cid:"):
+                self.inline_image_count += 1
+            elif src.startswith(("http://", "https://")):
+                self.remote_image_count += 1
+
+            width = attr_map.get("width", "").strip()
+            height = attr_map.get("height", "").strip()
+            try:
+                if width and height:
+                    dims = (
+                        int(re.sub(r"[^\d]", "", width) or "0"),
+                        int(re.sub(r"[^\d]", "", height) or "0"),
+                    )
+                    if dims in GENERIC_TRACKING_PIXEL_DIMENSIONS:
+                        self.hidden_reasons.append(
+                            {
+                                "tag": "img",
+                                "reason": "tracking_pixel_like",
+                                "dimensions": dims,
+                            }
+                        )
+            except Exception:
+                pass
+
+        if tag in {"a"}:
+            href = attr_map.get("href", "")
+            if href:
+                self.link_hrefs.append(href)
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = (tag or "").lower()
+        if tag in {"script", "style", "template", "noscript"}:
+            self._skip_depth = max(0, self._skip_depth - 1)
+            return
+        if self._hidden_stack:
+            self._pop_hidden(tag)
+
+    def handle_data(self, data: str) -> None:
+        text = unescape(data or "")
+        text = re.sub(r"\s+", " ", text).strip()
+        if not text:
+            return
+        if self._in_hidden_context():
+            self.hidden_parts.append(text)
+            reason = (
+                self._hidden_stack[-1]
+                if self._hidden_stack
+                else {"tag": None, "reason": "hidden_context"}
+            )
+            self.hidden_reasons.append(
+                {
+                    "tag": reason.get("tag"),
+                    "reason": reason.get("reason"),
+                    "style_tokens": reason.get("style_tokens"),
+                    "text": text,
+                }
+            )
+        else:
+            self.visible_parts.append(text)
+
+    def handle_comment(self, data: str) -> None:
+        comment = re.sub(r"\s+", " ", unescape(data or "")).strip()
+        if comment:
+            self.comments.append(comment)
+
+    def get_visible_text(self) -> str:
+        return re.sub(r"\s+", " ", " ".join(self.visible_parts)).strip()
+
+    def get_hidden_text(self) -> List[str]:
+        return unique_list(self.hidden_parts)
+
+    def get_suspicious_hidden_reasons(self) -> List[Dict[str, Any]]:
+        suspicious: List[Dict[str, Any]] = []
+        for item in self.hidden_reasons:
+            text = item.get("text", "")
+            reason = item.get("reason")
+            if not text:
+                continue
+            # Conservative gating:
+            # Only escalate if hidden text has strong obfuscation traits or includes interactive content.
+            if (
+                _contains_url(text)
+                or _contains_form_control(text)
+                or _looks_like_obfuscated_text(text)
+                or _safe_text_length(text) >= 80
+            ):
+                suspicious.append(item)
+            elif reason in {"hidden_input"}:
+                suspicious.append(item)
+            elif reason == "tracking_pixel_like":
+                suspicious.append(item)
+        return suspicious
+
+    def has_benign_hidden(self) -> bool:
+        return bool(self.hidden_parts) and not self.get_suspicious_hidden_reasons()
+
+
 def extract_hidden_html_text(html_text: str) -> List[str]:
+    """
+    Return only hidden HTML text that looks suspicious enough to matter.
+    Benign formatting, accessibility helpers, or simple layout-only hidden
+    fragments are intentionally not treated as threat signals.
+    """
     if not html_text:
         return []
-    hidden: List[str] = []
-    for _, _, inner in HIDDEN_STYLE_RE.findall(html_text):
-        txt = unescape(_strip_html_tags(inner))
-        txt = re.sub(r"\s+", " ", txt).strip()
-        if txt:
-            hidden.append(txt)
-    for comment in re.findall(r"<!--(.*?)-->", html_text, re.DOTALL):
-        txt = unescape(comment)
-        txt = re.sub(r"\s+", " ", txt).strip()
+    parser = _HTMLVisibilityExtractor()
+    try:
+        parser.feed(html_text)
+        parser.close()
+    except Exception as exc:
+        logger.debug("HTML parse failed while extracting hidden text: %s", exc)
+        return []
+
+    hidden = []
+    for item in parser.get_suspicious_hidden_reasons():
+        txt = item.get("text", "")
         if txt:
             hidden.append(txt)
     return unique_list(hidden)
+
+
+def analyze_html_visibility(html_text: str) -> Dict[str, Any]:
+    """
+    Structured HTML visibility analysis used by the analyzer/scoring layer.
+    """
+    if not html_text:
+        return {
+            "visible_text": "",
+            "hidden_text": [],
+            "hidden_reasons": [],
+            "comments": [],
+            "inline_image_count": 0,
+            "remote_image_count": 0,
+            "suspicious_hidden_detected": False,
+            "benign_hidden_detected": False,
+            "link_hrefs": [],
+        }
+    parser = _HTMLVisibilityExtractor()
+    try:
+        parser.feed(html_text)
+        parser.close()
+    except Exception as exc:
+        logger.debug("HTML parse failed: %s", exc)
+        return {
+            "visible_text": _strip_html_tags(unescape(html_text)),
+            "hidden_text": [],
+            "hidden_reasons": [{"reason": "parse_error", "error": str(exc)}],
+            "comments": [],
+            "inline_image_count": 0,
+            "remote_image_count": 0,
+            "suspicious_hidden_detected": False,
+            "benign_hidden_detected": False,
+            "link_hrefs": [],
+        }
+
+    suspicious = parser.get_suspicious_hidden_reasons()
+    return {
+        "visible_text": parser.get_visible_text(),
+        "hidden_text": parser.get_hidden_text(),
+        "hidden_reasons": suspicious,
+        "comments": unique_list(parser.comments),
+        "inline_image_count": parser.inline_image_count,
+        "remote_image_count": parser.remote_image_count,
+        "suspicious_hidden_detected": bool(suspicious),
+        "benign_hidden_detected": parser.has_benign_hidden(),
+        "link_hrefs": unique_list(parser.link_hrefs),
+    }
+
+
+def _decode_part(part) -> str:
+    try:
+        payload = part.get_payload(decode=True)
+        if payload is not None:
+            charset = part.get_content_charset() or "utf-8"
+            return payload.decode(charset, errors="replace")
+    except Exception:
+        pass
+    try:
+        payload = part.get_payload()
+        if isinstance(payload, str):
+            return payload
+    except Exception:
+        pass
+    return ""
 
 
 def extract_email_artifacts_from_raw(raw_email: bytes) -> Dict[str, Any]:
@@ -1178,22 +1483,25 @@ def extract_email_artifacts_from_raw(raw_email: bytes) -> Dict[str, Any]:
     html_parts: List[str] = []
     hidden_parts: List[str] = []
     links: List[str] = []
+    html_visible_parts: List[str] = []
+    html_hidden_reasons: List[Dict[str, Any]] = []
+    inline_image_count = 0
+    remote_image_count = 0
+    html_comments: List[str] = []
 
-    def _decode_part(part) -> str:
-        try:
-            payload = part.get_payload(decode=True)
-            if payload is not None:
-                charset = part.get_content_charset() or "utf-8"
-                return payload.decode(charset, errors="replace")
-        except Exception:
-            pass
-        try:
-            payload = part.get_payload()
-            if isinstance(payload, str):
-                return payload
-        except Exception:
-            pass
-        return ""
+    def _consume_html(text: str) -> None:
+        html_parts.append(text)
+        links.extend(extract_links_from_html(text))
+        visibility = analyze_html_visibility(text)
+        html_visible_parts.append(visibility["visible_text"])
+        hidden_parts.extend(visibility["hidden_text"])
+        html_hidden_reasons.extend(visibility["hidden_reasons"])
+        inline_image_count_local = int(visibility.get("inline_image_count") or 0)
+        remote_image_count_local = int(visibility.get("remote_image_count") or 0)
+        nonlocal inline_image_count, remote_image_count
+        inline_image_count += inline_image_count_local
+        remote_image_count += remote_image_count_local
+        html_comments.extend(visibility.get("comments") or [])
 
     if msg.is_multipart():
         for part in msg.walk():
@@ -1207,9 +1515,7 @@ def extract_email_artifacts_from_raw(raw_email: bytes) -> Dict[str, Any]:
                 plain_parts.append(text)
                 links.extend(extract_links_from_text(text))
             elif ctype == "text/html":
-                html_parts.append(text)
-                links.extend(extract_links_from_html(text))
-                hidden_parts.extend(extract_hidden_html_text(text))
+                _consume_html(text)
     else:
         ctype = msg.get_content_type()
         text = _decode_part(msg)
@@ -1217,15 +1523,27 @@ def extract_email_artifacts_from_raw(raw_email: bytes) -> Dict[str, Any]:
             plain_parts.append(text)
             links.extend(extract_links_from_text(text))
         elif ctype == "text/html":
-            html_parts.append(text)
-            links.extend(extract_links_from_html(text))
-            hidden_parts.extend(extract_hidden_html_text(text))
+            _consume_html(text)
+
+    suspicious_hidden_detected = bool(html_hidden_reasons)
 
     return {
         "plain_text": "\n".join(plain_parts).strip(),
         "html_text": "\n".join(html_parts).strip(),
+        "html_visible_text": "\n".join([p for p in html_visible_parts if p]).strip(),
         "hidden_text": unique_list(hidden_parts),
+        "hidden_html_reasons": unique_list(
+            [json.dumps(r, sort_keys=True) for r in html_hidden_reasons]
+        ),
+        "hidden_html_detected": suspicious_hidden_detected,
+        "html_comments": unique_list(html_comments),
         "links": unique_list(links),
+        "inline_image_count": inline_image_count,
+        "remote_image_count": remote_image_count,
+        "html_visible_text_length": len(
+            "\n".join([p for p in html_visible_parts if p]).strip()
+        ),
+        "plain_text_length": len("\n".join(plain_parts).strip()),
     }
 
 
@@ -1236,10 +1554,9 @@ def try_decode_qr_from_image_bytes(image_bytes: bytes) -> List[str]:
     if not image_bytes:
         return []
 
-    # OpenCV path
     try:
         import numpy as np
-        import cv2
+        import cv2  # type: ignore
 
         arr = np.frombuffer(image_bytes, dtype=np.uint8)
         img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
@@ -1248,16 +1565,18 @@ def try_decode_qr_from_image_bytes(image_bytes: bytes) -> List[str]:
             data, _, _ = detector.detectAndDecode(img)
             if data:
                 return [data]
-            ok, decoded_info, _, _ = detector.detectAndDecodeMulti(img)
-            if ok and decoded_info:
-                return [d for d in decoded_info if d]
+            try:
+                ok, decoded_info, _, _ = detector.detectAndDecodeMulti(img)
+                if ok and decoded_info:
+                    return [d for d in decoded_info if d]
+            except Exception:
+                pass
     except Exception:
         pass
 
-    # pyzbar path
     try:
         from PIL import Image
-        from pyzbar.pyzbar import decode as zbar_decode
+        from pyzbar.pyzbar import decode as zbar_decode  # type: ignore
         import io
 
         img = Image.open(io.BytesIO(image_bytes))
@@ -1308,11 +1627,15 @@ def parse_attachments_from_raw(raw_email: bytes) -> List[Dict[str, Any]]:
     try:
         parts = msg.walk() if msg.is_multipart() else [msg]
         for part in parts:
-            cdisp = part.get_content_disposition()
+            cdisp = (part.get_content_disposition() or "").lower()
             filename = part.get_filename()
             content_type = part.get_content_type()
-            if cdisp != "attachment" and not filename:
+            is_inline = cdisp == "inline"
+            is_attachment = cdisp == "attachment"
+
+            if not is_attachment and not filename:
                 continue
+
             try:
                 payload = part.get_payload(decode=True) or b""
             except Exception:
@@ -1349,6 +1672,9 @@ def parse_attachments_from_raw(raw_email: bytes) -> List[Dict[str, Any]]:
                 {
                     "filename": filename,
                     "content_type": content_type,
+                    "content_disposition": cdisp or None,
+                    "is_inline": is_inline,
+                    "is_attachment": is_attachment,
                     "size": size,
                     "sha256": sha,
                     "md5": md5,
@@ -1381,8 +1707,11 @@ def check_header_spoof(
     reasons: List[str] = []
 
     if from_domain and reply_to_domain and from_domain != reply_to_domain:
-        flags.append("from_replyto_mismatch")
-        reasons.append("From and Reply-To domains differ")
+        from_root = get_domain_parts(from_domain).get("root") or from_domain
+        reply_root = get_domain_parts(reply_to_domain).get("root") or reply_to_domain
+        if from_root != reply_root:
+            flags.append("from_replyto_mismatch")
+            reasons.append("From and Reply-To domains differ")
 
     spf_primary = _worst_result(parsed_auth.get("spf", []))
     if spf_primary:

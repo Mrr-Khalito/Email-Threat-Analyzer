@@ -1,103 +1,53 @@
-# app/nlp_rules.py
-
 from __future__ import annotations
 
-import email
-import hashlib
-import ipaddress
 import json
 import logging
 import math
 import re
 import unicodedata
 from difflib import SequenceMatcher
-from email import policy
-from email.parser import BytesParser
-from functools import lru_cache
-from html import unescape
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
-from urllib.parse import urlparse, urlsplit
+from urllib.parse import urlsplit
 
-from app.utils import (
-    BRAND_DICTIONARY,
-    GLOBAL_SAFE_DOMAINS,
-    KNOWN_BLACKLIST,
-    KNOWN_BRANDS,
-    KEYWORD_GROUPS,
-    KEYWORD_MULTIPLIERS,
-    SHORTENER_DOMAINS,
-    SUSPICIOUS_TLDS,
-    URL_REGEX,
-    _detect_homograph_sender_domain,
-    detect_homograph,
-    detect_suspicious_domain as _utils_detect_suspicious_domain,
-    extract_links_from_text,
-    get_brand_for_domain,
-    get_domain,
-    get_domain_from_email,
-    get_domain_parts,
-    has_invalid_percent_encoding,
-    is_domain_whitelisted as _utils_is_domain_whitelisted,
-    is_ip_url,
-    is_plain_http,
-    is_shortener,
-    normalize_url,
-)
+from app import utils as u
 
 logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).resolve().parent.parent / "data"
 DOMAIN_BLACKLIST_FILE = BASE_DIR / "domains.json"
 
-
-try:
-    from app.utils import extract_links_from_html as _utils_extract_links_from_html  # type: ignore
-except Exception:
-    _utils_extract_links_from_html = None
-
-try:
-    from app.utils import extract_hidden_html_text as _utils_extract_hidden_html_text  # type: ignore
-except Exception:
-    _utils_extract_hidden_html_text = None
-
-try:
-    from app.utils import compute_brand_similarity_score as _utils_compute_brand_similarity_score  # type: ignore
-except Exception:
-    _utils_compute_brand_similarity_score = None
-
-try:
-    from app.utils import analyze_url_features as _utils_analyze_url_features  # type: ignore
-except Exception:
-    _utils_analyze_url_features = None
-
-try:
-    from app.utils import extract_email_artifacts_from_raw as _utils_extract_email_artifacts_from_raw  # type: ignore
-except Exception:
-    _utils_extract_email_artifacts_from_raw = None
-
-try:
-    from app.utils import try_decode_qr_from_image_bytes as _utils_try_decode_qr_from_image_bytes  # type: ignore
-except Exception:
-    _utils_try_decode_qr_from_image_bytes = None
-
-try:
-    from app.utils import qr_payload_seems_phishy as _utils_qr_payload_seems_phishy  # type: ignore
-except Exception:
-    _utils_qr_payload_seems_phishy = None
-
-
 # ---------------------------------------------------------------------
-# Generic helpers
+# Conservative, production-oriented NLP rules
 # ---------------------------------------------------------------------
+#
+# Design goals:
+# - Treat benign HTML structure as normal unless it contains actual hidden
+#   coercive or credential-harvesting content.
+# - Prefer contextual scoring over binary flags.
+# - Keep outputs stable and backward-compatible for downstream scoring.
+# - Preserve external dataset-driven behavior instead of hardcoding large lists.
+#
+# This module intentionally leans on app.utils for low-level parsing and
+# canonicalization, while keeping NLP and social-engineering logic here.
+# ---------------------------------------------------------------------
+
+
 def unique_list(items: Sequence[Any]) -> List[Any]:
     seen: Set[Any] = set()
     out: List[Any] = []
-    for item in items:
-        if item not in seen:
-            seen.add(item)
+    for item in items or []:
+        key = item if isinstance(item, (str, int, float, tuple)) else repr(item)
+        if key not in seen:
+            seen.add(key)
             out.append(item)
     return out
+
+
+def _normalize_text(text: Optional[str]) -> str:
+    if not text:
+        return ""
+    return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", text)).strip().lower()
 
 
 def _read_lines_file(path: Path) -> Set[str]:
@@ -110,50 +60,63 @@ def _read_lines_file(path: Path) -> Set[str]:
         return set()
 
 
-def _normalize_text(text: Optional[str]) -> str:
-    if not text:
-        return ""
-    return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", text)).strip().lower()
-
-
 def _normalize_domain_name(domain: Optional[str]) -> Optional[str]:
     if not domain:
         return None
-    d = str(domain).strip().lower()
-    d = re.sub(r"^(mailto:|mailto\()", "", d, flags=re.IGNORECASE)
-    d = d.rstrip(")")
-    if d.startswith("www."):
-        d = d[4:]
     try:
+        d = str(domain).strip().lower()
+        d = re.sub(r"^(mailto:|mailto\()", "", d, flags=re.IGNORECASE)
+        d = d.rstrip(")")
+        if d.startswith("www."):
+            d = d[4:]
         return ".".join(unicodedata.normalize("NFKC", lbl) for lbl in d.split("."))
     except Exception:
-        return d
+        return str(domain).strip().lower()
 
 
 def _normalize_domain_entry(entry: Optional[str]) -> Optional[str]:
     if not entry:
         return None
-    entry = str(entry).strip().lower()
     try:
-        dom = get_domain(entry)
+        dom = u.get_domain(entry)
         return _normalize_domain_name(dom)
     except Exception:
-        if entry.startswith("www."):
-            return entry[4:]
         return _normalize_domain_name(entry)
 
 
-def _safe_host(domain_or_url: str) -> str:
-    if not domain_or_url:
+def _strip_html_tags(html_text: str) -> str:
+    if not html_text:
         return ""
+    txt = re.sub(r"<[^>]+>", " ", html_text)
     try:
-        parsed = urlparse(domain_or_url)
-        if parsed.hostname:
-            return parsed.hostname.lower().lstrip("www.")
+        from html import unescape
+
+        txt = unescape(txt)
     except Exception:
         pass
-    m = re.match(r"^(?:https?://)?([^/\s?#]+)", domain_or_url)
-    return m.group(1).lower().lstrip("www.") if m else domain_or_url.lower()
+    return re.sub(r"\s+", " ", txt).strip()
+
+
+def _extract_visible_text_from_html(html_text: str) -> str:
+    """
+    Extracts user-visible text only. Hidden elements are intentionally ignored
+    here; they are handled separately and conservatively elsewhere.
+    """
+    if not html_text:
+        return ""
+    text = re.sub(r"<!--.*?-->", " ", html_text, flags=re.DOTALL)
+    text = re.sub(
+        r"<script.*?>.*?</script>", " ", text, flags=re.IGNORECASE | re.DOTALL
+    )
+    text = re.sub(r"<style.*?>.*?</style>", " ", text, flags=re.IGNORECASE | re.DOTALL)
+    text = re.sub(r"<[^>]+>", " ", text)
+    try:
+        from html import unescape
+
+        text = unescape(text)
+    except Exception:
+        pass
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def _entropy(s: str) -> float:
@@ -176,25 +139,23 @@ def _count_percent_sequences(s: str) -> int:
     return len(re.findall(r"%[0-9A-Fa-f]{2}", s))
 
 
-def _strip_html_tags(html_text: str) -> str:
-    if not html_text:
-        return ""
-    txt = re.sub(r"<[^>]+>", " ", html_text)
-    txt = unescape(txt)
-    return re.sub(r"\s+", " ", txt).strip()
-
-
-def _extract_visible_text_from_html(html_text: str) -> str:
-    if not html_text:
-        return ""
-    text = re.sub(r"<!--.*?-->", " ", html_text, flags=re.DOTALL)
-    text = re.sub(
-        r"<script.*?>.*?</script>", " ", text, flags=re.IGNORECASE | re.DOTALL
-    )
-    text = re.sub(r"<style.*?>.*?</style>", " ", text, flags=re.IGNORECASE | re.DOTALL)
-    text = re.sub(r"<[^>]+>", " ", text)
-    text = unescape(text)
-    return re.sub(r"\s+", " ", text).strip()
+def _replace_lookalikes_cached(text: str) -> str:
+    if not text:
+        return text
+    out = _normalize_domain_name(text) or text
+    try:
+        lookalikes = getattr(u, "LOOKALIKE_MAP", {}) or {}
+    except Exception:
+        lookalikes = {}
+    for src in sorted(lookalikes.keys(), key=lambda k: -len(k)):
+        try:
+            if src and src in out:
+                out = out.replace(src, lookalikes[src])
+        except Exception:
+            continue
+    if len(out) > 3:
+        out = out.replace("rn", "m").replace("vv", "w")
+    return out
 
 
 def _try_decode_punycode(domain: str) -> Optional[str]:
@@ -215,23 +176,10 @@ def _try_decode_punycode(domain: str) -> Optional[str]:
         return None
 
 
-def _replace_lookalikes_cached(text: str) -> str:
-    if not text:
-        return text
-    out = _normalize_domain_name(text) or text
-    try:
-        from app.utils import LOOKALIKE_MAP  # type: ignore
-    except Exception:
-        LOOKALIKE_MAP = {}
-    for src in sorted(LOOKALIKE_MAP.keys(), key=lambda k: -len(k)):
-        try:
-            if src and src in out:
-                out = out.replace(src, LOOKALIKE_MAP[src])
-        except Exception:
-            continue
-    if len(out) > 3:
-        out = out.replace("rn", "m").replace("vv", "w")
-    return out
+def _safe_contains(text: str, phrase: str) -> bool:
+    if not text or not phrase:
+        return False
+    return phrase in text.lower()
 
 
 def _phrase_occurrences(text: str, phrase: str) -> int:
@@ -241,26 +189,23 @@ def _phrase_occurrences(text: str, phrase: str) -> int:
     return len(re.findall(r"\b" + re.escape(phrase) + r"\b", norm))
 
 
-def _count_brand_hits_in_domain(domain: str) -> int:
-    if not domain:
-        return 0
-    domain = _normalize_domain_name(domain) or domain
-    count = 0
-    for brand in KNOWN_BRANDS.keys():
-        if brand in domain:
-            count += 1
-    for brand in BRAND_DICTIONARY:
-        if brand in domain:
-            count += 1
-    return count
+def _score_pattern_hits(text: str, patterns: Iterable[str]) -> Tuple[int, List[str]]:
+    hits: List[str] = []
+    score = 0
+    norm = _normalize_text(text)
+    for pat in patterns:
+        if re.search(pat, norm, flags=re.IGNORECASE):
+            hits.append(pat)
+            score += 1
+    return score, hits
 
 
 # ---------------------------------------------------------------------
-# Blacklist / whitelist
+# Datasets / domain lists
 # ---------------------------------------------------------------------
 def load_domain_blacklist() -> Set[str]:
     result: Set[str] = set()
-    for e in KNOWN_BLACKLIST:
+    for e in getattr(u, "KNOWN_BLACKLIST", set()):
         nd = _normalize_domain_entry(e)
         if nd:
             result.add(nd)
@@ -290,8 +235,7 @@ def load_domain_blacklist() -> Set[str]:
                     if nd:
                         result.add(nd)
         except Exception:
-            pass
-
+            logger.debug("Failed to load domain blacklist", exc_info=True)
     return result
 
 
@@ -311,42 +255,31 @@ def _is_domain_in_blacklist(domain: Optional[str], blacklist: Set[str]) -> bool:
 
 
 def is_blacklisted_domain(url: str) -> bool:
-    return _is_domain_in_blacklist(get_domain(url), BLACKLISTED_DOMAINS)
+    return _is_domain_in_blacklist(u.get_domain(url), BLACKLISTED_DOMAINS)
 
 
 def is_domain_whitelisted(domain: Optional[str]) -> bool:
     domain = _normalize_domain_name(domain)
     if not domain:
         return False
-
     try:
-        if _utils_is_domain_whitelisted(domain):
+        if u.is_domain_whitelisted(domain):
             return True
     except Exception:
         pass
-
-    if domain in GLOBAL_SAFE_DOMAINS:
+    if domain in getattr(u, "GLOBAL_SAFE_DOMAINS", set()):
         return True
-
-    try:
-        trusted = getattr(
-            __import__("app.utils", fromlist=["TRUSTED_DOMAINS"]),
-            "TRUSTED_DOMAINS",
-            set(),
-        )
-        if domain in trusted:
-            return True
-    except Exception:
-        pass
-
-    for bd in KNOWN_BRANDS.values():
+    trusted = getattr(u, "TRUSTED_DOMAINS", set())
+    if domain in trusted:
+        return True
+    for bd in getattr(u, "KNOWN_BRANDS", {}).values():
         if domain == bd or domain.endswith("." + bd):
             return True
     return False
 
 
 # ---------------------------------------------------------------------
-# Brand helpers
+# Brand / similarity helpers
 # ---------------------------------------------------------------------
 _BRAND_TOKENS: Optional[Set[str]] = None
 
@@ -358,18 +291,18 @@ def _build_brand_tokens() -> Set[str]:
 
     tokens: Set[str] = set()
     try:
-        tokens.update({k.lower() for k in KNOWN_BRANDS.keys() if k})
+        tokens.update({k.lower() for k in getattr(u, "KNOWN_BRANDS", {}).keys() if k})
     except Exception:
         pass
     try:
-        for dom in KNOWN_BRANDS.values():
-            root = get_domain_parts(dom).get("root")
+        for dom in getattr(u, "KNOWN_BRANDS", {}).values():
+            root = u.get_domain_parts(dom).get("root")
             if root:
                 tokens.add(root.split(".")[0].lower())
     except Exception:
         pass
     try:
-        tokens.update({b.lower() for b in BRAND_DICTIONARY if b})
+        tokens.update({b.lower() for b in getattr(u, "BRAND_DICTIONARY", set()) if b})
     except Exception:
         pass
     for blk in BLACKLISTED_DOMAINS:
@@ -378,57 +311,6 @@ def _build_brand_tokens() -> Set[str]:
 
     _BRAND_TOKENS = {t for t in tokens if t}
     return _BRAND_TOKENS
-
-
-@lru_cache(maxsize=8192)
-def _get_brand_for_domain_cached(domain: Optional[str]) -> Optional[str]:
-    if not domain:
-        return None
-    domain = _normalize_domain_name(domain)
-    if not domain:
-        return None
-
-    try:
-        for brand, brand_domain in KNOWN_BRANDS.items():
-            if domain == brand_domain or domain.endswith("." + brand_domain):
-                return brand
-    except Exception:
-        pass
-
-    try:
-        for brand, brand_domain in KNOWN_BRANDS.items():
-            if brand and brand in domain and domain != brand_domain:
-                return brand
-    except Exception:
-        pass
-
-    decoded = _try_decode_punycode(domain)
-    if decoded and decoded != domain:
-        for brand in KNOWN_BRANDS.keys():
-            if brand in decoded:
-                return brand
-
-    substituted = _replace_lookalikes_cached(domain)
-    for brand in KNOWN_BRANDS.keys():
-        if brand in substituted:
-            return brand
-
-    digits_to_letters = domain.translate(
-        str.maketrans({"0": "o", "1": "i", "3": "e", "5": "s", "7": "t"})
-    )
-    for brand in KNOWN_BRANDS.keys():
-        if brand in digits_to_letters:
-            return brand
-
-    for brand in BRAND_DICTIONARY:
-        if brand in domain:
-            return brand
-
-    return None
-
-
-def get_brand_for_domain_cached(domain: Optional[str]) -> Optional[str]:
-    return _get_brand_for_domain_cached(domain)
 
 
 def _brand_similarity_from_strings(domain: str, brand: str) -> Dict[str, Any]:
@@ -471,16 +353,522 @@ def _brand_similarity_from_strings(domain: str, brand: str) -> Dict[str, Any]:
 def compute_brand_similarity_score(
     domain: Optional[str], brand: Optional[str]
 ) -> Dict[str, Any]:
-    if _utils_compute_brand_similarity_score is not None:
-        try:
-            return _utils_compute_brand_similarity_score(domain, brand)
-        except Exception:
-            pass
-    return _brand_similarity_from_strings(domain or "", brand or "")
+    try:
+        return u.compute_brand_similarity_score(domain, brand)
+    except Exception:
+        return _brand_similarity_from_strings(domain or "", brand or "")
+
+
+def get_brand_for_domain_cached(domain: Optional[str]) -> Optional[str]:
+    try:
+        return u.get_brand_for_domain_cached(domain)
+    except Exception:
+        return u.get_brand_for_domain(domain)
+
+
+def detect_homograph(domain: str, brand: Optional[str]) -> Dict[str, Any]:
+    try:
+        return u.detect_homograph(domain, brand)
+    except Exception:
+        res = {
+            "mixed_scripts": False,
+            "normalized": None,
+            "puny_decoded": None,
+            "lookalike_substitution": None,
+            "matches_brand": False,
+            "brand_similarity": None,
+        }
+        if not domain:
+            return res
+        norm = _normalize_domain_name(domain)
+        res["normalized"] = norm
+        if not norm:
+            return res
+        res["puny_decoded"] = _try_decode_punycode(norm)
+        res["lookalike_substitution"] = _replace_lookalikes_cached(norm)
+        if brand:
+            sim = compute_brand_similarity_score(norm, brand)
+            res["brand_similarity"] = sim
+            res["matches_brand"] = bool(sim.get("matched"))
+        return res
+
+
+def _count_brand_hits_in_domain(domain: str) -> int:
+    if not domain:
+        return 0
+    domain = _normalize_domain_name(domain) or domain
+    count = 0
+    for brand in getattr(u, "KNOWN_BRANDS", {}).keys():
+        if brand in domain:
+            count += 1
+    for brand in getattr(u, "BRAND_DICTIONARY", set()):
+        if brand in domain:
+            count += 1
+    return count
+
+
+def detect_brand_stuffing(
+    url: str, brand_token: Optional[str] = None
+) -> Dict[str, Any]:
+    out = {"count": 0, "segments": [], "score": 0}
+    if not url:
+        return out
+
+    norm = u.normalize_url(url)
+    domain = u.get_domain(norm)
+    parts = u.get_domain_parts(domain)
+    sub = parts.get("subdomain") or ""
+    path = ""
+    try:
+        path = urlsplit(norm).path or ""
+    except Exception:
+        path = ""
+
+    segments: List[str] = []
+    if sub:
+        segments.extend([s for s in sub.split(".") if s])
+    if path:
+        segments.extend([p for p in re.split(r"[\/\-]+", path) if p])
+
+    tokens_to_check: Set[str] = (
+        {brand_token.lower()} if brand_token else _build_brand_tokens()
+    )
+    count = 0
+    matched_segments: List[str] = []
+    for seg in segments:
+        seg_l = seg.lower()
+        for t in tokens_to_check:
+            if not t:
+                continue
+            if seg_l == t or t in seg_l:
+                count += 1
+                matched_segments.append(seg)
+
+    out["count"] = count
+    out["segments"] = matched_segments
+    if count > 1:
+        out["score"] = (count - 1) * 8
+    return out
 
 
 # ---------------------------------------------------------------------
-# Phrase dictionaries / keyword groups
+# URL / link helpers
+# ---------------------------------------------------------------------
+def extract_links_from_text(text: str) -> List[str]:
+    try:
+        return u.extract_links_from_text(text)
+    except Exception:
+        return u.extract_links(text)
+
+
+def extract_links(text: str) -> List[str]:
+    try:
+        return u.extract_links(text)
+    except Exception:
+        return extract_links_from_text(text)
+
+
+def extract_links_from_html(html_text: str) -> List[str]:
+    try:
+        return u.extract_links_from_html(html_text)
+    except Exception:
+        if not html_text:
+            return []
+        hrefs = re.findall(r'href=[\'"]([^\'"]+)[\'"]', html_text, flags=re.IGNORECASE)
+        srcs = [
+            s
+            for s in re.findall(
+                r'src=[\'"]([^\'"]+)[\'"]', html_text, flags=re.IGNORECASE
+            )
+            if s.startswith(("http://", "https://"))
+        ]
+        return unique_list(extract_links_from_text(" ".join(hrefs + srcs)))
+
+
+def flag_suspicious_links(
+    links: Sequence[str], sender_brand: Optional[str] = None
+) -> Set[str]:
+    flagged: Set[str] = set()
+    for link in links or []:
+        try:
+            l = u.normalize_url(link)
+            det = detect_suspicious_domain(l, sender_brand=sender_brand)
+            if det.get("is_suspicious"):
+                flagged.add(l)
+        except Exception:
+            try:
+                flagged.add(u.normalize_url(link))
+            except Exception:
+                flagged.add(str(link))
+    return flagged
+
+
+def has_suspicious_tld(url: str) -> bool:
+    try:
+        return u.has_suspicious_tld(url)
+    except Exception:
+        domain = u.get_domain(url)
+        if not domain:
+            return False
+        parts = u.get_domain_parts(domain)
+        tld = f".{parts.get('tld')}" if parts.get("tld") else ""
+        return bool(tld and tld in getattr(u, "SUSPICIOUS_TLDS", set()))
+
+
+def analyze_url_features(url: str, brand: Optional[str] = None) -> Dict[str, Any]:
+    try:
+        return u.analyze_url_features(url, brand=brand)
+    except Exception:
+        raw = url or ""
+        normalized = u.normalize_url(raw)
+        parsed = urlsplit(normalized) if normalized else urlsplit(raw)
+        host = parsed.hostname or u.get_domain(raw)
+        host = _normalize_domain_name(host) or (host or "")
+        path = parsed.path or ""
+        query = parsed.query or ""
+        parts = (
+            u.get_domain_parts(host)
+            if host
+            else {"subdomain": "", "root": "", "tld": ""}
+        )
+
+        brand_guess = brand or get_brand_for_domain_cached(host)
+        brand_sim = (
+            compute_brand_similarity_score(host, brand_guess)
+            if brand_guess
+            else {"score": 0, "method": None, "matched": False}
+        )
+
+        return {
+            "raw": raw,
+            "normalized": normalized,
+            "domain": host,
+            "scheme": parsed.scheme.lower() if parsed.scheme else "",
+            "length": len(raw),
+            "domain_length": len(host or ""),
+            "path_length": len(path),
+            "query_length": len(query),
+            "entropy": _entropy(raw),
+            "percent_encoding_count": _count_percent_sequences(raw),
+            "has_invalid_percent_encoding": u.has_invalid_percent_encoding(raw),
+            "subdomain_count": (
+                0
+                if not parts.get("subdomain")
+                else len([x for x in str(parts.get("subdomain")).split(".") if x])
+            ),
+            "subdomain": parts.get("subdomain"),
+            "root": parts.get("root"),
+            "tld": parts.get("tld"),
+            "is_ip": u.is_ip_url(raw),
+            "is_plain_http": u.is_plain_http(raw),
+            "is_shortener": u.is_shortener(raw),
+            "suspicious_tld": has_suspicious_tld(raw),
+            "brand_guess": brand_guess,
+            "brand_similarity": brand_sim,
+            "homograph": detect_homograph(host, brand_guess) if brand_guess else None,
+        }
+
+
+def detect_suspicious_domain(
+    url: str, sender_brand: Optional[str] = None
+) -> Dict[str, Any]:
+    try:
+        result = u.detect_suspicious_domain(url, sender_brand)
+        if isinstance(result, dict):
+            result.setdefault("domain", u.get_domain(url))
+            result.setdefault("is_suspicious", False)
+            result.setdefault("reasons", [])
+            result.setdefault("tags", [])
+            result.setdefault("brand", get_brand_for_domain_cached(u.get_domain(url)))
+            result.setdefault("domain_parts", u.get_domain_parts(u.get_domain(url)))
+            return result
+    except Exception:
+        pass
+
+    domain = u.get_domain(url)
+    domain_norm = _normalize_domain_name(domain)
+    reasons: List[str] = []
+    tags: List[str] = []
+
+    if not domain_norm:
+        return {"domain": domain, "is_suspicious": False, "reasons": [], "tags": []}
+
+    if domain_norm in getattr(u, "GLOBAL_SAFE_DOMAINS", set()) or is_domain_whitelisted(
+        domain_norm
+    ):
+        return {
+            "domain": domain_norm,
+            "is_suspicious": False,
+            "reasons": [],
+            "tags": [],
+            "brand": None,
+            "domain_parts": u.get_domain_parts(domain_norm),
+            "features": analyze_url_features(url, sender_brand),
+        }
+
+    if domain_norm in BLACKLISTED_DOMAINS:
+        return {
+            "domain": domain_norm,
+            "is_suspicious": True,
+            "reasons": ["blacklisted"],
+            "tags": ["blacklist"],
+            "brand": None,
+            "domain_parts": u.get_domain_parts(domain_norm),
+            "features": analyze_url_features(url, sender_brand),
+        }
+
+    if u.is_ip_url(url) or re.match(r"^\d{1,3}(?:\.\d{1,3}){3}$", domain_norm):
+        return {
+            "domain": domain_norm,
+            "is_suspicious": True,
+            "reasons": ["ip_address"],
+            "tags": ["IP"],
+            "brand": None,
+            "domain_parts": u.get_domain_parts(domain_norm),
+            "features": analyze_url_features(url, sender_brand),
+        }
+
+    if u.is_plain_http(url):
+        reasons.append("plain_http")
+        tags.append("http")
+    if u.is_shortener(url):
+        reasons.append("shortener")
+        tags.append("short")
+    if u.has_invalid_percent_encoding(url):
+        reasons.append("obfuscated_url")
+        tags.append("obfuscated")
+    if any(lbl.startswith("xn--") for lbl in domain_norm.split(".")):
+        reasons.append("punycode_detected")
+        tags.append("punycode")
+    else:
+        pun_decoded = _try_decode_punycode(domain_norm)
+        if pun_decoded and pun_decoded != domain_norm:
+            reasons.append("punycode_detected")
+            tags.append("punycode")
+
+    parts = u.get_domain_parts(domain_norm)
+    tld = f".{parts.get('tld')}" if parts.get("tld") else ""
+    if tld and tld in getattr(u, "SUSPICIOUS_TLDS", set()):
+        reasons.append("suspicious_tld")
+        tags.append("tld")
+
+    for kw in getattr(u, "SUSPICIOUS_KEYWORDS", set()):
+        if kw and kw in domain_norm and not is_domain_whitelisted(domain_norm):
+            reasons.append("suspicious_keyword")
+            tags.append(kw)
+            break
+
+    dash_count = domain_norm.count("-")
+    if dash_count >= 2:
+        reasons.append("weird_dash_pattern")
+        tags.append("dashy")
+
+    brand_hits = _count_brand_hits_in_domain(domain_norm)
+    if brand_hits >= 2:
+        reasons.append("brand_stuffing")
+        tags.append("brand_stuffing")
+
+    link_brand = get_brand_for_domain_cached(domain_norm)
+    if not sender_brand:
+        sender_brand = link_brand
+
+    trusted = is_domain_whitelisted(domain_norm)
+
+    if sender_brand:
+        try:
+            homog = detect_homograph(domain_norm, sender_brand)
+            if homog.get("mixed_scripts"):
+                reasons.append("mixed_scripts")
+                tags.append("homograph")
+            if homog.get("puny_decoded") and homog.get("matches_brand"):
+                reasons.append("punycode_matches_brand")
+                tags.append("punycode")
+            if homog.get("lookalike_substitution") and homog.get("matches_brand"):
+                reasons.append("lookalike_matches_brand")
+                tags.append("lookalike")
+        except Exception:
+            logger.debug("Homograph detection failed", exc_info=True)
+
+    if link_brand and getattr(u, "KNOWN_BRANDS", {}).get(link_brand):
+        canonical = getattr(u, "KNOWN_BRANDS", {}).get(link_brand)
+        if canonical and not (
+            domain_norm == canonical or domain_norm.endswith("." + canonical)
+        ):
+            substituted = _replace_lookalikes_cached(domain_norm)
+            if link_brand in substituted and link_brand not in domain_norm:
+                reasons.append("homograph_brand")
+                tags.append("homograph")
+            reasons.append("link_brand_mismatch")
+            tags.append("brand_mismatch")
+
+    if not trusted:
+        for brand in getattr(u, "KNOWN_BRANDS", {}).keys():
+            if (
+                brand in domain_norm
+                and getattr(u, "KNOWN_BRANDS", {}).get(brand) != domain_norm
+            ):
+                reasons.append("brand_appears_in_domain")
+                tags.append("brand_appears")
+
+    if sender_brand:
+        canonical = getattr(u, "KNOWN_BRANDS", {}).get(sender_brand)
+        if canonical and not (
+            domain_norm == canonical or domain_norm.endswith("." + canonical)
+        ):
+            substituted = _replace_lookalikes_cached(domain_norm)
+            if sender_brand in substituted and sender_brand not in domain_norm:
+                reasons.append("homograph")
+                tags.append("homograph")
+            digits_to_letters = domain_norm.translate(
+                str.maketrans({"0": "o", "1": "i", "3": "e", "5": "s", "7": "t"})
+            )
+            if sender_brand in digits_to_letters and sender_brand not in domain_norm:
+                reasons.append("digit_substitution")
+                tags.append("digit_substitution")
+            if sender_brand in domain_norm:
+                reasons.append("impersonation")
+                tags.append("impersonation")
+            if dash_count >= 1 and sender_brand in domain_norm:
+                reasons.append("brand_dash_impostor")
+                tags.append("brand_impostor")
+
+    if trusted and not reasons:
+        return {
+            "domain": domain_norm,
+            "is_suspicious": False,
+            "reasons": [],
+            "tags": [],
+            "brand": link_brand,
+            "domain_parts": u.get_domain_parts(domain_norm),
+            "features": analyze_url_features(url, sender_brand),
+        }
+
+    return {
+        "domain": domain_norm,
+        "is_suspicious": len(reasons) > 0,
+        "reasons": unique_list(reasons),
+        "tags": unique_list(tags),
+        "brand": link_brand,
+        "domain_parts": u.get_domain_parts(domain_norm),
+        "features": analyze_url_features(url, sender_brand),
+    }
+
+
+def short_link_expand_hint(link: str) -> Dict[str, Any]:
+    try:
+        l = u.normalize_url(link)
+    except Exception:
+        l = link or ""
+    dom = u.get_domain(l)
+    is_short = dom in getattr(u, "SHORTENER_DOMAINS", set()) or u.is_shortener(l)
+    if is_short:
+        return {
+            "is_shortener": True,
+            "method": "http_head",
+            "note": "Perform an upstream HTTP HEAD/GET with redirects allowed to expand short links safely.",
+        }
+    return {
+        "is_shortener": False,
+        "method": "none",
+        "note": "Not recognized as known shortener.",
+    }
+
+
+def compute_url_feature_breakdown(
+    url: str, sender_brand: Optional[str] = None
+) -> Dict[str, Any]:
+    feat = analyze_url_features(url, brand=sender_brand)
+    domain = feat.get("domain") or u.get_domain(url)
+    brand_guess = feat.get("brand_guess") or get_brand_for_domain_cached(domain)
+    feat["brand_stuffing"] = detect_brand_stuffing(url, brand_guess)
+    feat["suspicious_domain"] = detect_suspicious_domain(url, sender_brand)
+    return feat
+
+
+# ---------------------------------------------------------------------
+# HTML / hidden-content helpers
+# ---------------------------------------------------------------------
+def extract_hidden_html_text(html_text: str) -> List[str]:
+    try:
+        return u.extract_hidden_html_text(html_text)
+    except Exception:
+        if not html_text:
+            return []
+        hidden: List[str] = []
+        for _, _, inner in re.findall(
+            r'<([a-z0-9]+)([^>]*style=[\'"][^\'"]*(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0|font-size\s*:\s*0)[^\'"]*[\'"][^>]*)>(.*?)</\1>',
+            html_text,
+            flags=re.IGNORECASE | re.DOTALL,
+        ):
+            txt = _strip_html_tags(inner)
+            if txt:
+                hidden.append(txt)
+        for comment in re.findall(r"<!--(.*?)-->", html_text, re.DOTALL):
+            txt = re.sub(r"\s+", " ", comment).strip()
+            if txt:
+                hidden.append(txt)
+        return unique_list(hidden)
+
+
+def _hidden_html_risk_score(
+    html_text: str, hidden_fragments: Sequence[str]
+) -> Tuple[int, List[str]]:
+    """
+    Hidden HTML is only penalized when it looks deliberately evasive or coercive.
+    Plain formatting, accessibility text, and inline-image scaffolding should not
+    trigger strong risk.
+    """
+    if not html_text and not hidden_fragments:
+        return 0, []
+
+    high_risk_phrases = (
+        "verify your account",
+        "confirm your identity",
+        "reset your password",
+        "password reset",
+        "security alert",
+        "urgent action",
+        "update payment",
+        "login now",
+        "scan the qr code",
+        "scan qr",
+        "mfa",
+        "otp",
+        "one-time password",
+    )
+
+    score = 0
+    reasons: List[str] = []
+
+    html_norm = _normalize_text(html_text)
+    hidden_joined = _normalize_text(" ".join(hidden_fragments or []))
+
+    # Only count hidden content if it actually carries coercive or credential cues.
+    hidden_hits = [p for p in high_risk_phrases if p in hidden_joined]
+    if hidden_hits:
+        score += 20 + 8 * len(hidden_hits)
+        reasons.append("hidden_coercive_text")
+
+    # Penalize scripts/styles/comments only when they also contain high-risk cues.
+    if hidden_fragments and hidden_hits:
+        score += min(15, 3 * len(hidden_fragments))
+        reasons.append("hidden_html_detected")
+
+    # A malicious HTML body with visible coercion but hidden extras gets a bump.
+    visible_norm = _extract_visible_text_from_html(html_text)
+    visible_urgency = any(
+        k in _normalize_text(visible_norm)
+        for k in ("urgent", "immediately", "verify", "suspend", "locked")
+    )
+    if hidden_hits and visible_urgency:
+        score += 10
+        reasons.append("visible_hidden_coercion_combo")
+
+    return min(score, 60), reasons
+
+
+# ---------------------------------------------------------------------
+# NLP phrase model
 # ---------------------------------------------------------------------
 _DEFAULT_CATEGORY_WEIGHTS: Dict[str, int] = {
     "contextual_keywords": 30,
@@ -496,6 +884,8 @@ _DEFAULT_CATEGORY_WEIGHTS: Dict[str, int] = {
 
 PHRASE_WEIGHTS: Dict[str, int] = {}
 CATEGORIES: Dict[str, List[str]] = {}
+PHRASES_SORTED: List[str] = []
+_PHRASE_TO_CATEGORY: Dict[str, str] = {}
 
 
 def _build_phrase_weights_and_categories(
@@ -509,47 +899,45 @@ def _build_phrase_weights_and_categories(
     for cat, payload in groups.items():
         categories.setdefault(cat, [])
         if isinstance(payload, dict):
-            for phrase, w in payload.items():
-                if not isinstance(phrase, str):
-                    continue
-                phrase_norm = phrase.strip().lower()
-                if not phrase_norm:
-                    continue
-                try:
-                    weight = int(w)
-                except Exception:
-                    weight = _DEFAULT_CATEGORY_WEIGHTS.get(cat, 20)
-                prev = phrase_weights.get(phrase_norm)
-                if prev is None or weight > prev:
-                    phrase_weights[phrase_norm] = weight
-                categories[cat].append(phrase_norm)
+            items = payload.items()
         elif isinstance(payload, list):
-            default_w = _DEFAULT_CATEGORY_WEIGHTS.get(cat, 20)
-            for phrase in payload:
-                if not isinstance(phrase, str):
-                    continue
-                phrase_norm = phrase.strip().lower()
-                if not phrase_norm:
-                    continue
-                prev = phrase_weights.get(phrase_norm)
-                if prev is None or default_w > prev:
-                    phrase_weights[phrase_norm] = default_w
-                categories[cat].append(phrase_norm)
+            items = [(phrase, None) for phrase in payload]
+        else:
+            continue
+
+        default_w = _DEFAULT_CATEGORY_WEIGHTS.get(cat, 20)
+        for phrase, w in items:
+            if not isinstance(phrase, str):
+                continue
+            phrase_norm = phrase.strip().lower()
+            if not phrase_norm:
+                continue
+            try:
+                weight = int(w) if w is not None else default_w
+            except Exception:
+                weight = default_w
+            prev = phrase_weights.get(phrase_norm)
+            if prev is None or weight > prev:
+                phrase_weights[phrase_norm] = weight
+            categories[cat].append(phrase_norm)
 
     return phrase_weights, categories
 
 
-PHRASE_WEIGHTS, CATEGORIES = _build_phrase_weights_and_categories(KEYWORD_GROUPS or {})
-PHRASES_SORTED: List[str] = sorted(PHRASE_WEIGHTS.keys(), key=lambda s: -len(s))
+PHRASE_WEIGHTS, CATEGORIES = _build_phrase_weights_and_categories(
+    getattr(u, "KEYWORD_GROUPS", {}) or {}
+)
+PHRASES_SORTED = sorted(PHRASE_WEIGHTS.keys(), key=lambda s: -len(s))
 
-_PHRASE_TO_CATEGORY: Dict[str, str] = {}
 for cat, phrases in CATEGORIES.items():
     for p in phrases:
         if p and p not in _PHRASE_TO_CATEGORY:
             _PHRASE_TO_CATEGORY[p] = cat
         elif p:
-            cur_mult = float(KEYWORD_MULTIPLIERS.get(_PHRASE_TO_CATEGORY[p], 1.0))
-            new_mult = float(KEYWORD_MULTIPLIERS.get(cat, 1.0))
+            cur_mult = float(
+                getattr(u, "KEYWORD_MULTIPLIERS", {}).get(_PHRASE_TO_CATEGORY[p], 1.0)
+            )
+            new_mult = float(getattr(u, "KEYWORD_MULTIPLIERS", {}).get(cat, 1.0))
             if new_mult > cur_mult:
                 _PHRASE_TO_CATEGORY[p] = cat
 
@@ -574,7 +962,7 @@ def contains_phishing_keyword(text: str) -> Set[str]:
 
 
 # ---------------------------------------------------------------------
-# PII / social engineering
+# Social engineering patterns
 # ---------------------------------------------------------------------
 _PII_PATTERNS = {
     "ssn": re.compile(r"(ssn|social security number|last 4 digits)", re.IGNORECASE),
@@ -655,76 +1043,18 @@ def detect_pii_requests(text: str) -> Set[str]:
     return found
 
 
-def _extract_hidden_text_from_html(html_text: str) -> List[str]:
-    if not html_text:
-        return []
-    if _utils_extract_hidden_html_text is not None:
-        try:
-            out = _utils_extract_hidden_html_text(html_text)
-            return unique_list(out or [])
-        except Exception:
-            pass
-
-    hidden: List[str] = []
-    # Common CSS tricks
-    for _, _, inner in re.findall(
-        r'<([a-z0-9]+)([^>]*style=[\'"][^\'"]*(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0|font-size\s*:\s*0)[^\'"]*[\'"][^>]*)>(.*?)</\1>',
-        html_text,
-        flags=re.IGNORECASE | re.DOTALL,
-    ):
-        txt = unescape(_strip_html_tags(inner))
-        txt = re.sub(r"\s+", " ", txt).strip()
-        if txt:
-            hidden.append(txt)
-
-    # Hidden comments
-    for comment in re.findall(r"<!--(.*?)-->", html_text, re.DOTALL):
-        txt = unescape(comment)
-        txt = re.sub(r"\s+", " ", txt).strip()
-        if txt:
-            hidden.append(txt)
-
-    # Script/style text can also hide instructions
-    for tag in ("script", "style"):
-        for inner in re.findall(
-            rf"<{tag}.*?>(.*?)</{tag}>", html_text, flags=re.IGNORECASE | re.DOTALL
-        ):
-            txt = unescape(_strip_html_tags(inner))
-            txt = re.sub(r"\s+", " ", txt).strip()
-            if txt:
-                hidden.append(txt)
-
-    return unique_list(hidden)
-
-
-def extract_hidden_html_text(html_text: str) -> List[str]:
-    return _extract_hidden_text_from_html(html_text)
-
-
-def _score_pattern_hits(text: str, patterns: Iterable[str]) -> Tuple[int, List[str]]:
-    hits: List[str] = []
-    score = 0
-    norm = _normalize_text(text)
-    for pat in patterns:
-        if re.search(pat, norm, flags=re.IGNORECASE):
-            hits.append(pat)
-            score += 1
-    return score, hits
-
-
 def analyze_social_engineering_signals(
     text: str,
     html_text: Optional[str] = None,
     hidden_text: Optional[Sequence[str]] = None,
     links: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
-    combined = text or ""
-    if html_text:
-        combined += "\n" + _extract_visible_text_from_html(html_text)
-    if hidden_text:
-        combined += "\n" + "\n".join(hidden_text)
+    combined_visible = text or ""
+    visible_html = _extract_visible_text_from_html(html_text or "") if html_text else ""
+    if visible_html:
+        combined_visible += "\n" + visible_html
 
-    norm = _normalize_text(combined)
+    norm = _normalize_text(combined_visible)
 
     urgency_score, urgency_hits = _score_pattern_hits(norm, URGENT_PATTERNS)
     fear_score, fear_hits = _score_pattern_hits(norm, FEAR_PATTERNS)
@@ -733,14 +1063,13 @@ def analyze_social_engineering_signals(
     greeting_score, greeting_hits = _score_pattern_hits(norm, GREETINGS)
     qr_lure_score, qr_lure_hits = _score_pattern_hits(norm, QR_LURE_PATTERNS)
 
-    generic_greeting = bool(greeting_hits)
-    coercive_language = urgency_score > 0 or fear_score > 0
-    impersonation = bool(authority_hits) and bool(cred_hits)
+    pii_hits = detect_pii_requests(combined_visible)
+    suspicious_links = len(flag_suspicious_links(list(links or []))) if links else 0
 
-    pii_hits = detect_pii_requests(combined)
-    suspicious_links = 0
-    if links:
-        suspicious_links = len(flag_suspicious_links(list(links)))
+    # Hidden content is a weak signal unless it actually contains coercive cues.
+    hidden_score, hidden_reasons = _hidden_html_risk_score(
+        html_text or "", hidden_text or []
+    )
 
     score = (
         urgency_score * 14
@@ -750,13 +1079,15 @@ def analyze_social_engineering_signals(
         + len(pii_hits) * 15
         + suspicious_links * 12
         + qr_lure_score * 14
+        + hidden_score
     )
 
-    # Extra lift when the message combines coercion and a concrete action request.
     if urgency_score and cred_score:
         score += 20
     if fear_score and suspicious_links:
         score += 15
+    if hidden_score and (urgency_score or cred_score or fear_score):
+        score += 10
 
     return {
         "score": min(score, 1000),
@@ -764,11 +1095,13 @@ def analyze_social_engineering_signals(
         "fear": fear_score > 0,
         "authority": authority_score > 0,
         "credential_request": cred_score > 0,
-        "generic_greeting": generic_greeting,
-        "coercive_language": coercive_language,
-        "impersonation": impersonation,
+        "generic_greeting": bool(greeting_hits),
+        "coercive_language": bool(urgency_score > 0 or fear_score > 0),
+        "impersonation": bool(authority_hits) and bool(cred_hits),
         "qr_lure": qr_lure_score > 0,
         "pii_hits": sorted(pii_hits),
+        "hidden_html_risk": hidden_score,
+        "hidden_html_reasons": hidden_reasons,
         "matched": {
             "urgency": urgency_hits,
             "fear": fear_hits,
@@ -780,380 +1113,188 @@ def analyze_social_engineering_signals(
     }
 
 
-# ---------------------------------------------------------------------
-# HTML / URL helpers
-# ---------------------------------------------------------------------
-_HREF_RE = re.compile(r'href=[\'"]([^\'"]+)[\'"]', re.IGNORECASE)
-_SRC_RE = re.compile(r'src=[\'"]([^\'"]+)[\'"]', re.IGNORECASE)
+def contextual_keyword_score(
+    text: str,
+    links: Optional[Sequence[str]] = None,
+    html_text: Optional[str] = None,
+    hidden_text: Optional[Sequence[str]] = None,
+) -> int:
+    if not text and not html_text and not hidden_text:
+        return 0
 
+    combined_text = text or ""
+    visible_html = _extract_visible_text_from_html(html_text or "") if html_text else ""
+    if visible_html:
+        combined_text += "\n" + visible_html
 
-def extract_links(text: str) -> List[str]:
-    try:
-        return extract_links_from_text(text)
-    except Exception:
-        matches = [normalize_url(m.group(0)) for m in URL_REGEX.finditer(text or "")]
-        seen: Set[str] = set()
-        out: List[str] = []
-        for m in matches:
-            if m not in seen:
-                seen.add(m)
-                out.append(m)
-        return out
+    links = list(links or extract_links(combined_text))
+    matched = get_matched_phrases(combined_text)
+    score = 0
 
+    flagged_links = flag_suspicious_links(links)
+    flagged_link_count = len(flagged_links)
+    pii_hits = detect_pii_requests(combined_text)
+    brand_tokens = _build_brand_tokens()
 
-def extract_links_from_html(html_text: str) -> List[str]:
-    if not html_text:
-        return []
-    if _utils_extract_links_from_html is not None:
-        try:
-            return _utils_extract_links_from_html(html_text)
-        except Exception:
-            pass
+    lower_combined = _normalize_text(combined_text)
+    for phrase in matched:
+        base = PHRASE_WEIGHTS.get(phrase, 0)
+        occ = _phrase_occurrences(combined_text, phrase)
+        freq_bonus = 0
+        if occ > 1:
+            freq_bonus = min(int(base * 0.5 * (occ - 1)), int(base * 2.0))
+        category = _PHRASE_TO_CATEGORY.get(phrase)
+        multiplier = float(getattr(u, "KEYWORD_MULTIPLIERS", {}).get(category, 1.0))
 
-    links: List[str] = []
-    links.extend(_HREF_RE.findall(html_text))
-    for src in _SRC_RE.findall(html_text):
-        if src.startswith("http"):
-            links.append(src)
-    return unique_list(extract_links_from_text(" ".join(links)))
+        contribution = int((base + freq_bonus) * multiplier)
 
+        if phrase in lower_combined:
+            idx = lower_combined.find(phrase)
+            context = lower_combined[max(0, idx - 50) : idx + len(phrase) + 50]
+            if any(brand in context for brand in brand_tokens):
+                contribution = int(contribution * 1.6)
+        if category == "keyword_urgency" and (flagged_link_count > 0 or pii_hits):
+            contribution = int(contribution * 1.4)
+        if category == "keyword_brand":
+            contribution = int(contribution * 1.25)
 
-def has_suspicious_tld(url: str) -> bool:
-    domain = get_domain(url)
-    if not domain:
-        return False
-    return any(domain.endswith(tld) for tld in SUSPICIOUS_TLDS)
+        score += contribution
 
+    urgency_phrases = set(CATEGORIES.get("keyword_urgency", []))
+    high_phrases = set(CATEGORIES.get("keyword_high", []))
+    score += len(urgency_phrases & matched) * 12
+    score += len(high_phrases & matched) * 18
 
-def analyze_url_features(url: str, brand: Optional[str] = None) -> Dict[str, Any]:
-    if _utils_analyze_url_features is not None:
-        try:
-            return _utils_analyze_url_features(url, brand=brand)
-        except Exception:
-            pass
+    if pii_hits:
+        score += len(pii_hits) * 30
+    if flagged_link_count:
+        score += flagged_link_count * 28
 
-    raw = url or ""
-    normalized = normalize_url(raw)
-    parsed = urlsplit(normalized) if normalized else urlsplit(raw)
-    host = parsed.hostname or get_domain(raw)
-    host = _normalize_domain_name(host) or (host or "")
-    path = parsed.path or ""
-    query = parsed.query or ""
-    full = normalized or raw
+    for l in links:
+        if u.is_shortener(l):
+            score += 10
 
-    parts = get_domain_parts(host) if host else {"subdomain": "", "root": "", "tld": ""}
+        dom = u.get_domain(l)
+        candidate_brand = get_brand_for_domain_cached(dom)
+        if candidate_brand is None:
+            for t in list(brand_tokens)[:20]:
+                if t and t in (dom or ""):
+                    candidate_brand = t
+                    break
 
-    brand_guess = brand or get_brand_for_domain(host)
-    brand_sim = (
-        compute_brand_similarity_score(host, brand_guess)
-        if brand_guess
-        else {"score": 0, "method": None, "matched": False}
-    )
-    homograph = (
-        detect_homograph(host, brand_guess)
-        if brand_guess
-        else {
-            "mixed_scripts": False,
-            "normalized": host,
-            "puny_decoded": _try_decode_punycode(host),
-            "lookalike_substitution": _replace_lookalikes_cached(host),
-            "matches_brand": False,
-            "brand_similarity": None,
-        }
-    )
+        if candidate_brand:
+            try:
+                homog = detect_homograph(dom, candidate_brand)
+                if homog.get("mixed_scripts"):
+                    score += 30
+                if homog.get("matches_brand") and homog.get("puny_decoded"):
+                    score += 22
+                brand_sim = homog.get("brand_similarity") or {}
+                if brand_sim and brand_sim.get("score", 0) >= 85:
+                    score += 12
+            except Exception:
+                pass
 
-    return {
-        "raw": raw,
-        "normalized": normalized,
-        "domain": host,
-        "scheme": parsed.scheme.lower() if parsed.scheme else "",
-        "length": len(full),
-        "domain_length": len(host or ""),
-        "path_length": len(path),
-        "query_length": len(query),
-        "entropy": _entropy(full),
-        "percent_encoding_count": _count_percent_sequences(full),
-        "has_invalid_percent_encoding": has_invalid_percent_encoding(full),
-        "subdomain_count": (
-            0
-            if not parts.get("subdomain")
-            else len([x for x in str(parts.get("subdomain")).split(".") if x])
-        ),
-        "subdomain": parts.get("subdomain"),
-        "root": parts.get("root"),
-        "tld": parts.get("tld"),
-        "is_ip": is_ip_url(full),
-        "is_plain_http": is_plain_http(full),
-        "is_shortener": is_shortener(full),
-        "suspicious_tld": has_suspicious_tld(full),
-        "brand_guess": brand_guess,
-        "brand_similarity": brand_sim,
-        "homograph": homograph,
-    }
-
-
-def detect_suspicious_domain(
-    url: str, sender_brand: Optional[str] = None
-) -> Dict[str, Any]:
-    if _utils_detect_suspicious_domain is not None:
-        try:
-            result = _utils_detect_suspicious_domain(url, sender_brand)
-            # Normalize shape a little so downstream code can rely on keys.
-            if isinstance(result, dict):
-                result.setdefault("domain", get_domain(url))
-                result.setdefault("is_suspicious", False)
-                result.setdefault("reasons", [])
-                result.setdefault("tags", [])
-                result.setdefault("brand", get_brand_for_domain(get_domain(url)))
-                result.setdefault("domain_parts", get_domain_parts(get_domain(url)))
-                return result
-        except Exception:
-            pass
-
-    domain = get_domain(url)
-    domain_norm = _normalize_domain_name(domain)
-    reasons: List[str] = []
-    tags: List[str] = []
-
-    if not domain_norm:
-        return {"domain": domain, "is_suspicious": False, "reasons": [], "tags": []}
-
-    if domain_norm in GLOBAL_SAFE_DOMAINS or is_domain_whitelisted(domain_norm):
-        return {
-            "domain": domain_norm,
-            "is_suspicious": False,
-            "reasons": [],
-            "tags": [],
-            "brand": None,
-            "domain_parts": get_domain_parts(domain_norm),
-        }
-
-    if domain_norm in BLACKLISTED_DOMAINS:
-        return {
-            "domain": domain_norm,
-            "is_suspicious": True,
-            "reasons": ["blacklisted"],
-            "tags": ["blacklist"],
-            "brand": None,
-            "domain_parts": get_domain_parts(domain_norm),
-        }
-
-    if is_ip_url(url) or re.match(r"^\d{1,3}(?:\.\d{1,3}){3}$", domain_norm):
-        reasons.append("ip_address")
-        tags.append("IP")
-        return {
-            "domain": domain_norm,
-            "is_suspicious": True,
-            "reasons": reasons,
-            "tags": tags,
-            "brand": None,
-            "domain_parts": get_domain_parts(domain_norm),
-        }
-
-    if is_plain_http(url):
-        reasons.append("plain_http")
-        tags.append("http")
-    if is_shortener(url):
-        reasons.append("shortener")
-        tags.append("short")
-    if has_invalid_percent_encoding(url):
-        reasons.append("obfuscated_url")
-        tags.append("obfuscated")
-    if any(domain_norm.endswith(tld) for tld in SUSPICIOUS_TLDS):
-        reasons.append("suspicious_tld")
-        tags.append("tld")
-    if domain_norm.count("-") >= 2:
-        reasons.append("weird_dash_pattern")
-        tags.append("dashy")
-
-    if any(lbl.startswith("xn--") for lbl in domain_norm.split(".")):
-        reasons.append("punycode_detected")
-        tags.append("punycode")
-    else:
-        pun_decoded = _try_decode_punycode(domain_norm)
-        if pun_decoded and pun_decoded != domain_norm:
-            reasons.append("punycode_detected")
-            tags.append("punycode")
-
-    link_brand = get_brand_for_domain(domain_norm)
-    if sender_brand:
-        try:
-            homog = detect_homograph(domain_norm, sender_brand)
-            if homog.get("mixed_scripts"):
-                reasons.append("mixed_scripts")
-                tags.append("homograph")
-            if homog.get("puny_decoded") and homog.get("matches_brand"):
-                reasons.append("punycode_matches_brand")
-                tags.append("punycode")
-            if homog.get("lookalike_substitution") and homog.get("matches_brand"):
-                reasons.append("lookalike_matches_brand")
-                tags.append("lookalike")
-        except Exception:
-            pass
-
-        canonical = KNOWN_BRANDS.get(sender_brand)
-        if canonical and not (
-            domain_norm == canonical or domain_norm.endswith("." + canonical)
+        feat = compute_url_feature_breakdown(l, sender_brand=candidate_brand)
+        if feat.get("percent_encoding_count", 0) >= 2 or feat.get(
+            "has_invalid_percent_encoding"
         ):
-            substituted = _replace_lookalikes_cached(domain_norm)
-            digits_to_letters = domain_norm.translate(
-                str.maketrans({"0": "o", "1": "i", "3": "e", "5": "s", "7": "t"})
-            )
-            if sender_brand in substituted and sender_brand not in domain_norm:
-                reasons.append("homograph")
-                tags.append("homograph")
-            if sender_brand in digits_to_letters and sender_brand not in domain_norm:
-                reasons.append("digit_substitution")
-                tags.append("digit_substitution")
-            if sender_brand in domain_norm:
-                reasons.append("impersonation")
-                tags.append("impersonation")
-            if domain_norm.count("-") >= 1 and sender_brand in domain_norm:
-                reasons.append("brand_dash_impostor")
-                tags.append("brand_impostor")
+            score += 8
+        if feat.get("subdomain_count", 0) >= 3:
+            score += 6
+        if feat.get("length", 0) > 120:
+            score += 5
 
-    if link_brand and sender_brand and link_brand != sender_brand:
-        reasons.append("brand_mismatch")
-        tags.append("brand_mismatch")
+        bs = detect_brand_stuffing(l, candidate_brand)
+        if bs.get("score"):
+            score += int(bs["score"])
 
-    if _count_brand_hits_in_domain(domain_norm) >= 2:
-        reasons.append("brand_stuffing")
-        tags.append("brand_stuffing")
-
-    return {
-        "domain": domain_norm,
-        "is_suspicious": bool(reasons),
-        "reasons": unique_list(reasons),
-        "tags": unique_list(tags),
-        "brand": link_brand,
-        "domain_parts": get_domain_parts(domain_norm),
-    }
-
-
-def detect_brand_stuffing(
-    url: str, brand_token: Optional[str] = None
-) -> Dict[str, Any]:
-    out = {"count": 0, "segments": [], "score": 0}
-    if not url:
-        return out
-
-    norm = normalize_url(url)
-    domain = get_domain(norm)
-    parts = get_domain_parts(domain)
-    sub = parts.get("subdomain") or ""
-    path = ""
-
-    try:
-        path = url.split("/", 3)[-1] if "/" in url else ""
-    except Exception:
-        path = ""
-
-    segments: List[str] = []
-    if sub:
-        segments.extend([s for s in sub.split(".") if s])
-    if path:
-        segments.extend([p for p in re.split(r"[\/\-]+", path) if p])
-
-    tokens_to_check: Set[str] = (
-        {brand_token.lower()} if brand_token else _build_brand_tokens()
-    )
-    count = 0
-    matched_segments: List[str] = []
-    for seg in segments:
-        seg_l = seg.lower()
-        for t in tokens_to_check:
-            if not t:
-                continue
-            if seg_l == t or t in seg_l:
-                count += 1
-                matched_segments.append(seg)
-
-    out["count"] = count
-    out["segments"] = matched_segments
-    if count > 1:
-        out["score"] = (count - 1) * 8
-    return out
-
-
-def short_link_expand_hint(link: str) -> Dict[str, Any]:
-    try:
-        l = normalize_url(link)
-    except Exception:
-        l = link or ""
-    dom = get_domain(l)
-    is_short = dom in SHORTENER_DOMAINS or is_shortener(l)
-    if is_short:
-        return {
-            "is_shortener": True,
-            "method": "http_head",
-            "note": "Perform an upstream HTTP HEAD/GET with redirects allowed to expand short links safely.",
-        }
-    return {
-        "is_shortener": False,
-        "method": "none",
-        "note": "Not recognized as known shortener.",
-    }
-
-
-def compute_url_feature_breakdown(
-    url: str, sender_brand: Optional[str] = None
-) -> Dict[str, Any]:
-    feat = analyze_url_features(url, brand=sender_brand)
-    domain = feat.get("domain") or get_domain(url)
-    brand_guess = feat.get("brand_guess") or get_brand_for_domain(domain)
-    feat["brand_stuffing"] = detect_brand_stuffing(url, brand_guess)
-    feat["suspicious_domain"] = detect_suspicious_domain(url, sender_brand)
-    return feat
-
-
-def flag_suspicious_links(links: Sequence[str]) -> Set[str]:
-    flagged: Set[str] = set()
-    for link in links:
-        l = normalize_url(link)
-        try:
-            if (
-                is_ip_url(l)
-                or is_plain_http(l)
-                or is_shortener(l)
-                or has_suspicious_tld(l)
-                or is_blacklisted_domain(l)
-                or len(l) > 140
-                or has_invalid_percent_encoding(l)
+    if hidden_text:
+        hidden_score, hidden_reasons = _hidden_html_risk_score(
+            html_text or "", hidden_text
+        )
+        if hidden_score:
+            score += hidden_score
+            if any(
+                r in hidden_reasons
+                for r in ("hidden_coercive_text", "visible_hidden_coercion_combo")
             ):
-                flagged.add(l)
-                continue
+                score += 5
 
-            det = detect_suspicious_domain(l)
-            if det.get("is_suspicious"):
-                domain = get_domain(l)
-                trusted = is_domain_whitelisted(domain)
-                tags = {str(t).lower() for t in (det.get("tags") or [])}
-                reasons = {str(r).lower() for r in (det.get("reasons") or [])}
-                critical_markers = {
-                    "blacklist",
-                    "ip",
-                    "ip_address",
-                    "shortener",
-                    "plain_http",
-                    "http",
-                    "brand_stuffing",
-                    "punycode",
-                    "homograph",
-                    "lookalike",
-                    "brand_mismatch",
-                }
-                if trusted and not (
-                    tags & critical_markers or reasons & critical_markers
-                ):
-                    continue
-                flagged.add(l)
-        except Exception:
-            flagged.add(l)
-    return flagged
+    return int(min(max(score, 0), 10000))
+
+
+def compute_nlp_score(
+    text: str, html_text: Optional[str] = None
+) -> Tuple[int, Set[str]]:
+    combined = text or ""
+    if html_text:
+        combined += "\n" + _extract_visible_text_from_html(html_text)
+    score = contextual_keyword_score(combined, html_text=html_text)
+    matched = get_matched_phrases(combined)
+    return score, matched
+
+
+def compute_nlp_score_details(
+    text: str, html_text: Optional[str] = None
+) -> Dict[str, Any]:
+    links = extract_links(text or "")
+    matched = get_matched_phrases(text or "")
+    hidden = extract_hidden_html_text(html_text or "") if html_text else []
+
+    score = contextual_keyword_score(
+        text or "",
+        links,
+        html_text=html_text,
+        hidden_text=hidden,
+    )
+    flagged = flag_suspicious_links(links)
+    pii_hits = detect_pii_requests(text or "")
+    social = analyze_social_engineering_signals(
+        text or "", html_text=html_text, hidden_text=hidden, links=links
+    )
+
+    brand_stuffing_list = []
+    short_hints = []
+    url_features = []
+
+    for l in links:
+        dom = u.get_domain(l)
+        brand_guess = get_brand_for_domain_cached(dom)
+        bs = detect_brand_stuffing(l, brand_guess)
+        if bs.get("count", 0) > 1:
+            brand_stuffing_list.append({"url": l, "details": bs})
+        short_hints.append({"url": l, "short_hint": short_link_expand_hint(l)})
+        url_features.append(
+            {"url": l, "features": compute_url_feature_breakdown(l, brand_guess)}
+        )
+
+    hidden_risk, hidden_reasons = _hidden_html_risk_score(html_text or "", hidden)
+
+    return {
+        "score": score,
+        "matched_phrases": matched,
+        "links": links,
+        "flagged_links": list(flagged),
+        "pii_hits": list(pii_hits),
+        "hidden_html_text": hidden,
+        "hidden_html_risk": hidden_risk,
+        "hidden_html_reasons": hidden_reasons,
+        "social_engineering": social,
+        "brand_stuffing": brand_stuffing_list,
+        "short_link_hints": short_hints,
+        "url_features": url_features,
+    }
+
+
+def compute_nlp_score_with_details(
+    text: str, html_text: Optional[str] = None
+) -> Dict[str, Any]:
+    return compute_nlp_score_details(text, html_text=html_text)
 
 
 # ---------------------------------------------------------------------
-# Authentication header parsing
+# Authentication parsing
 # ---------------------------------------------------------------------
 def _split_auth_header_safely(header_value: str) -> List[str]:
     parts: List[str] = []
@@ -1300,347 +1441,129 @@ def parse_authentication_results_header(header_value: str) -> Dict[str, Any]:
     return out
 
 
+def parse_auth_results(raw_header: str) -> Dict[str, Any]:
+    return parse_authentication_results_header(raw_header)
+
+
 def _primary_auth_result(results: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     return results[0] if results else None
 
 
 def compute_auth_technical_score(parsed_auth: Dict[str, Any]) -> Dict[str, Any]:
-    score = 0
-    breakdown = {"spf": None, "dkim": None, "dmarc": None}
+    try:
+        return u.compute_auth_technical_score(parsed_auth)
+    except Exception:
+        score = 0
+        breakdown = {"spf": None, "dkim": None, "dmarc": None}
 
-    spf_primary = _primary_auth_result(parsed_auth.get("spf", []))
-    dkim_primary = _primary_auth_result(parsed_auth.get("dkim", []))
-    dmarc_primary = _primary_auth_result(parsed_auth.get("dmarc", []))
+        spf_primary = _primary_auth_result(parsed_auth.get("spf", []))
+        dkim_primary = _primary_auth_result(parsed_auth.get("dkim", []))
+        dmarc_primary = _primary_auth_result(parsed_auth.get("dmarc", []))
 
-    spf_fail = dkim_fail = dmarc_fail = False
+        spf_fail = dkim_fail = dmarc_fail = False
 
-    if spf_primary:
-        breakdown["spf"] = spf_primary.get("result")
-        if spf_primary.get("result") not in ("pass", "neutral"):
-            spf_fail = True
-            score += 15
+        if spf_primary:
+            breakdown["spf"] = spf_primary.get("result")
+            if spf_primary.get("result") not in ("pass", "neutral"):
+                spf_fail = True
+                score += 15
 
-    if dkim_primary:
-        breakdown["dkim"] = dkim_primary.get("result")
-        if dkim_primary.get("result") != "pass":
-            dkim_fail = True
-            score += 10
+        if dkim_primary:
+            breakdown["dkim"] = dkim_primary.get("result")
+            if dkim_primary.get("result") != "pass":
+                dkim_fail = True
+                score += 10
 
-    if dmarc_primary:
-        breakdown["dmarc"] = dmarc_primary.get("result")
-        if dmarc_primary.get("result") not in ("pass", "none", "quarantine"):
-            dmarc_fail = True
-            score += 25
+        if dmarc_primary:
+            breakdown["dmarc"] = dmarc_primary.get("result")
+            if dmarc_primary.get("result") not in ("pass", "none", "quarantine"):
+                dmarc_fail = True
+                score += 25
 
-    fail_count = sum(1 for x in (spf_fail, dkim_fail, dmarc_fail) if x)
-    if fail_count >= 2:
-        score = max(score, 90)
-    if fail_count == 3:
-        score = 100
+        fail_count = sum(1 for x in (spf_fail, dkim_fail, dmarc_fail) if x)
+        if fail_count >= 2:
+            score = max(score, 90)
+        if fail_count == 3:
+            score = 100
 
-    return {
-        "score": max(0, min(100, int(score))),
-        "breakdown": breakdown,
-        "fail_count": fail_count,
-    }
-
-
-# ---------------------------------------------------------------------
-# Received chain parsing
-# ---------------------------------------------------------------------
-
-
-def _extract_ip_candidates_from_received_header(raw: str) -> List[str]:
-    """Extract IPv4/IPv6 candidates from a Received header line."""
-    if not raw:
-        return []
-
-    candidates: List[str] = []
-
-    # Prefer bracketed addresses first; these are the most common in SMTP traces.
-    for m in re.finditer(r"\[([0-9A-Fa-f:.]+)\]", raw):
-        value = m.group(1).strip()
-        try:
-            ipaddress.ip_address(value)
-            candidates.append(value)
-        except Exception:
-            continue
-
-    # Bare IPv4 addresses.
-    for m in re.finditer(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", raw):
-        value = m.group(1)
-        try:
-            ipaddress.ip_address(value)
-            candidates.append(value)
-        except Exception:
-            continue
-
-    # Bare IPv6 addresses in the header text.
-    # Keep this intentionally conservative so we do not over-match timestamps or hostnames.
-    for m in re.finditer(r"\b(?:[0-9A-Fa-f]{1,4}:){2,}[0-9A-Fa-f:.]*\b", raw):
-        value = m.group(0)
-        try:
-            ipaddress.ip_address(value)
-            candidates.append(value)
-        except Exception:
-            continue
-
-    seen: Set[str] = set()
-    out: List[str] = []
-    for value in candidates:
-        if value not in seen:
-            seen.add(value)
-            out.append(value)
-    return out
+        return {
+            "score": max(0, min(100, int(score))),
+            "breakdown": breakdown,
+            "fail_count": fail_count,
+        }
 
 
 def parse_received_headers(received_headers: Sequence[str]) -> Dict[str, Any]:
-    hops: List[Dict[str, Any]] = []
-    ips_found: List[Dict[str, Any]] = []
+    try:
+        return u.parse_received_headers(received_headers)
+    except Exception:
+        hops: List[Dict[str, Any]] = []
+        ips_found: List[Dict[str, Any]] = []
 
-    for raw in received_headers or []:
-        hop = {"raw": raw, "from": None, "by": None, "ip": None, "is_private": None}
-        try:
-            m_from = re.search(r"\bfrom\s+([^\s;]+)", raw, flags=re.IGNORECASE)
-            if m_from:
-                hop["from"] = m_from.group(1)
+        for raw in received_headers or []:
+            hop = {"raw": raw, "from": None, "by": None, "ip": None, "is_private": None}
+            try:
+                m_from = re.search(r"\bfrom\s+([^\s;]+)", raw, flags=re.IGNORECASE)
+                if m_from:
+                    hop["from"] = m_from.group(1)
+                m_by = re.search(r"\bby\s+([^\s;]+)", raw, flags=re.IGNORECASE)
+                if m_by:
+                    hop["by"] = m_by.group(1)
+            except Exception:
+                pass
+            hops.append(hop)
 
-            m_by = re.search(r"\bby\s+([^\s;]+)", raw, flags=re.IGNORECASE)
-            if m_by:
-                hop["by"] = m_by.group(1)
-
-            ip_candidates = _extract_ip_candidates_from_received_header(raw)
-            if ip_candidates:
-                # Prefer the first globally routable address we see in the hop;
-                # otherwise fall back to the first valid candidate.
-                chosen_ip = None
-                chosen_private = None
-                for ip_str in ip_candidates:
-                    try:
-                        ip_obj = ipaddress.ip_address(ip_str)
-                        if chosen_ip is None:
-                            chosen_ip = ip_str
-                            chosen_private = ip_obj.is_private
-                        if ip_obj.is_global:
-                            chosen_ip = ip_str
-                            chosen_private = ip_obj.is_private
-                            break
-                    except Exception:
-                        continue
-
-                if chosen_ip is not None:
-                    hop["ip"] = chosen_ip
-                    hop["is_private"] = chosen_private
-                    ips_found.append(
-                        {"ip": chosen_ip, "is_private": chosen_private, "raw": raw}
-                    )
-        except Exception as e:
-            logger.debug("parse_received_headers error on raw=%s: %s", raw, e)
-        hops.append(hop)
-
-    origin_ip = None
-    origin_is_private = None
-    for entry in reversed(ips_found):
-        if entry.get("is_private") is False:
-            origin_ip = entry.get("ip")
-            origin_is_private = False
-            break
-        if origin_ip is None:
-            origin_ip = entry.get("ip")
-            origin_is_private = entry.get("is_private")
-
-    return {
-        "hops": hops,
-        "ips": ips_found,
-        "origin_ip": origin_ip,
-        "origin_is_private": origin_is_private,
-    }
+        return {
+            "hops": hops,
+            "ips": ips_found,
+            "origin_ip": None,
+            "origin_is_private": None,
+        }
 
 
 # ---------------------------------------------------------------------
-# Attachment / artifact parsing
+# Attachments / QR / raw email artifacts
 # ---------------------------------------------------------------------
 def parse_attachments_from_raw(raw_email: bytes) -> List[Dict[str, Any]]:
-    if raw_email is None:
-        return []
-    if isinstance(raw_email, str):
-        raw_email = raw_email.encode("utf-8", errors="replace")
-
     try:
-        msg = BytesParser(policy=policy.default).parsebytes(raw_email)
+        return u.parse_attachments_from_raw(raw_email)
     except Exception:
-        try:
-            msg = email.message_from_bytes(raw_email, policy=policy.default)
-        except Exception as e:
-            logger.debug("Failed to parse email bytes: %s", e)
-            return []
-
-    attachments: List[Dict[str, Any]] = []
-
-    try:
-        parts = msg.walk() if msg.is_multipart() else [msg]
-        for part in parts:
-            cdisp = part.get_content_disposition()
-            filename = part.get_filename()
-            content_type = part.get_content_type()
-            if cdisp != "attachment" and not filename:
-                continue
-            try:
-                payload = part.get_payload(decode=True) or b""
-            except Exception:
-                payload = b""
-            if not payload:
-                try:
-                    raw_payload = part.get_payload()
-                    if isinstance(raw_payload, str):
-                        payload = raw_payload.encode("utf-8", errors="replace")
-                except Exception:
-                    pass
-            payload = payload or b""
-            attachments.append(
-                {
-                    "filename": filename,
-                    "content_type": content_type,
-                    "size": len(payload),
-                    "sha256": hashlib.sha256(payload).hexdigest(),
-                    "md5": hashlib.md5(payload).hexdigest(),
-                    "payload_bytes": payload,
-                }
-            )
-    except Exception as e:
-        logger.debug("parse_attachments_from_raw error: %s", e)
-
-    return attachments
+        return []
 
 
 def extract_email_artifacts_from_raw(raw_email: bytes) -> Dict[str, Any]:
-    if _utils_extract_email_artifacts_from_raw is not None:
-        try:
-            return _utils_extract_email_artifacts_from_raw(raw_email)
-        except Exception:
-            pass
-
-    if raw_email is None:
-        raw_email = b""
-    if isinstance(raw_email, str):
-        raw_email = raw_email.encode("utf-8", errors="replace")
-
     try:
-        msg = BytesParser(policy=policy.default).parsebytes(raw_email)
+        return u.extract_email_artifacts_from_raw(raw_email)
     except Exception:
-        msg = email.message_from_bytes(raw_email, policy=policy.default)
-
-    plain_parts: List[str] = []
-    html_parts: List[str] = []
-    hidden_parts: List[str] = []
-    links: List[str] = []
-
-    def _decode_part(part) -> str:
-        try:
-            payload = part.get_payload(decode=True)
-            if payload is not None:
-                charset = part.get_content_charset() or "utf-8"
-                return payload.decode(charset, errors="replace")
-        except Exception:
-            pass
-        try:
-            payload = part.get_payload()
-            if isinstance(payload, str):
-                return payload
-        except Exception:
-            pass
-        return ""
-
-    parts = msg.walk() if msg.is_multipart() else [msg]
-    for part in parts:
-        if part.get_content_disposition() == "attachment":
-            continue
-        ctype = part.get_content_type()
-        text = _decode_part(part)
-        if not text:
-            continue
-        if ctype == "text/plain":
-            plain_parts.append(text)
-            links.extend(extract_links_from_text(text))
-        elif ctype == "text/html":
-            html_parts.append(text)
-            links.extend(extract_links_from_html(text))
-            hidden_parts.extend(extract_hidden_html_text(text))
-
-    return {
-        "plain_text": "\n".join(plain_parts).strip(),
-        "html_text": "\n".join(html_parts).strip(),
-        "hidden_text": unique_list(hidden_parts),
-        "links": unique_list(links),
-    }
+        if raw_email is None:
+            raw_email = b""
+        if isinstance(raw_email, str):
+            raw_email = raw_email.encode("utf-8", errors="replace")
+        return {"plain_text": "", "html_text": "", "hidden_text": [], "links": []}
 
 
-# ---------------------------------------------------------------------
-# QR helpers
-# ---------------------------------------------------------------------
 def try_decode_qr_from_image_bytes(image_bytes: bytes) -> List[str]:
-    if _utils_try_decode_qr_from_image_bytes is not None:
-        try:
-            return _utils_try_decode_qr_from_image_bytes(image_bytes)
-        except Exception:
-            pass
-
-    if not image_bytes:
-        return []
-
     try:
-        import cv2  # type: ignore
-        import numpy as np  # type: ignore
-
-        arr = np.frombuffer(image_bytes, dtype=np.uint8)
-        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-        if img is not None:
-            detector = cv2.QRCodeDetector()
-            data, _, _ = detector.detectAndDecode(img)
-            if data:
-                return [data]
-            ok, decoded_info, _, _ = detector.detectAndDecodeMulti(img)
-            if ok and decoded_info:
-                return [d for d in decoded_info if d]
-    except Exception:
-        pass
-
-    try:
-        from PIL import Image  # type: ignore
-        from pyzbar.pyzbar import decode as zbar_decode  # type: ignore
-        import io
-
-        img = Image.open(io.BytesIO(image_bytes))
-        results = []
-        for item in zbar_decode(img):
-            try:
-                data = item.data.decode("utf-8", errors="replace")
-                if data:
-                    results.append(data)
-            except Exception:
-                continue
-        return unique_list(results)
+        return u.try_decode_qr_from_image_bytes(image_bytes)
     except Exception:
         return []
 
 
 def qr_payload_seems_phishy(payload: str) -> bool:
-    if _utils_qr_payload_seems_phishy is not None:
-        try:
-            return _utils_qr_payload_seems_phishy(payload)
-        except Exception:
-            pass
-    if not payload:
-        return False
-    s = payload.lower().strip()
-    return bool(
-        s.startswith(("http://", "https://"))
-        or "login" in s
-        or "verify" in s
-        or "account" in s
-        or "password" in s
-        or "otp" in s
-    )
+    try:
+        return u.qr_payload_seems_phishy(payload)
+    except Exception:
+        if not payload:
+            return False
+        s = payload.lower().strip()
+        return bool(
+            s.startswith(("http://", "https://"))
+            or "login" in s
+            or "verify" in s
+            or "account" in s
+            or "password" in s
+            or "otp" in s
+        )
 
 
 def detect_qr_phishing_from_attachments(
@@ -1696,135 +1619,95 @@ def check_header_spoof(
     auth_results_header: Optional[str],
     received_headers: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
-    parsed_auth = parse_authentication_results_header(auth_results_header or "")
-    parsed_received = parse_received_headers(received_headers or [])
+    try:
+        return u.check_header_spoof(
+            from_header,
+            reply_to_header,
+            auth_results_header,
+            received_headers=received_headers,
+        )
+    except Exception:
+        parsed_auth = parse_authentication_results_header(auth_results_header or "")
+        parsed_received = parse_received_headers(received_headers or [])
 
-    from_domain = get_domain_from_email(from_header)
-    reply_to_domain = get_domain_from_email(reply_to_header)
+        from_domain = u.get_domain_from_email(from_header)
+        reply_to_domain = u.get_domain_from_email(reply_to_header)
 
-    flags: List[str] = []
-    reasons: List[str] = []
+        flags: List[str] = []
+        reasons: List[str] = []
 
-    if from_domain and reply_to_domain and from_domain != reply_to_domain:
-        flags.append("from_replyto_mismatch")
-        reasons.append("From and Reply-To domains differ")
+        if from_domain and reply_to_domain and from_domain != reply_to_domain:
+            flags.append("from_replyto_mismatch")
+            reasons.append("From and Reply-To domains differ")
 
-    spf_primary = _primary_auth_result(parsed_auth.get("spf", []))
-    dkim_primary = _primary_auth_result(parsed_auth.get("dkim", []))
-    dmarc_primary = _primary_auth_result(parsed_auth.get("dmarc", []))
-
-    if spf_primary:
-        if spf_primary.get("result") not in ("pass", "neutral"):
-            flags.append("spf_failed")
-            reasons.append(f"SPF: {spf_primary.get('result')}")
-    else:
-        reasons.append("no_spf_header")
-
-    if dkim_primary:
-        if dkim_primary.get("result") != "pass":
-            flags.append("dkim_failed")
-            reasons.append(f"DKIM: {dkim_primary.get('result')}")
-    else:
-        reasons.append("no_dkim_header")
-
-    if dmarc_primary:
-        if dmarc_primary.get("result") not in ("pass", "none", "quarantine"):
-            flags.append("dmarc_failed")
-            reasons.append(f"DMARC: {dmarc_primary.get('result')}")
-    else:
-        reasons.append("no_dmarc_header")
-
-    origin_ip = parsed_received.get("origin_ip")
-    if origin_ip:
-        try:
-            ip_obj = ipaddress.ip_address(origin_ip)
-            if (
-                ip_obj.is_private
-                and from_domain
-                and not is_domain_whitelisted(from_domain)
-            ):
-                flags.append("origin_private_ip")
-                reasons.append("Email origin IP is private")
-        except Exception:
-            logger.debug("Invalid origin IP: %s", origin_ip)
-
-    if from_domain:
-        norm_from = _normalize_domain_name(from_domain) or from_domain
-
-        if dmarc_primary:
-            dmarc_from = dmarc_primary.get("header_from")
-            if (
-                dmarc_from
-                and norm_from
-                and not (
-                    norm_from.endswith(dmarc_from) or dmarc_from.endswith(norm_from)
-                )
-            ):
-                flags.append("dmarc_header_from_mismatch")
-                reasons.append("DMARC header.from differs from From domain")
+        spf_primary = _primary_auth_result(parsed_auth.get("spf", []))
+        dkim_primary = _primary_auth_result(parsed_auth.get("dkim", []))
+        dmarc_primary = _primary_auth_result(parsed_auth.get("dmarc", []))
 
         if spf_primary:
-            spf_dom = spf_primary.get("domain")
-            if (
-                spf_dom
-                and norm_from
-                and not (norm_from.endswith(spf_dom) or spf_dom.endswith(norm_from))
-            ):
-                flags.append("spf_domain_mismatch")
-                reasons.append("SPF envelope domain differs from From domain")
+            if spf_primary.get("result") not in ("pass", "neutral"):
+                flags.append("spf_failed")
+                reasons.append(f"SPF: {spf_primary.get('result')}")
+        else:
+            reasons.append("no_spf_header")
 
-        try:
-            if any(ch.isalpha() for ch in norm_from):
-                hom = _detect_homograph_sender_domain(norm_from)
-                if hom:
-                    brand, method = hom
-                    flags.append("homograph_sender_domain")
-                    reasons.append(
-                        f"Sender domain appears to use confusable characters for brand '{brand}' ({method})"
-                    )
-        except Exception as e:
-            logger.debug("homograph detection error for %s: %s", norm_from, e)
+        if dkim_primary:
+            if dkim_primary.get("result") != "pass":
+                flags.append("dkim_failed")
+                reasons.append(f"DKIM: {dkim_primary.get('result')}")
+        else:
+            reasons.append("no_dkim_header")
 
-        brand_guess = get_brand_for_domain(from_domain)
-        if brand_guess:
-            sim = compute_brand_similarity_score(from_domain, brand_guess)
-            if (
-                sim.get("matched")
-                and sim.get("score", 0) >= 85
-                and from_domain != KNOWN_BRANDS.get(brand_guess)
-            ):
-                flags.append("brand_similarity_mismatch")
-                reasons.append(
-                    f"Sender domain is highly similar to brand '{brand_guess}'"
-                )
+        if dmarc_primary:
+            if dmarc_primary.get("result") not in ("pass", "none", "quarantine"):
+                flags.append("dmarc_failed")
+                reasons.append(f"DMARC: {dmarc_primary.get('result')}")
+        else:
+            reasons.append("no_dmarc_header")
 
-    auth_score = compute_auth_technical_score(parsed_auth)
-    if auth_score.get("fail_count", 0) > 0:
-        reasons.append(f"auth_technical_score:{auth_score['score']}")
+        origin_ip = parsed_received.get("origin_ip")
+        if origin_ip:
+            try:
+                import ipaddress
 
-    return {
-        "from_domain": from_domain,
-        "reply_to_domain": reply_to_domain,
-        "auth": parsed_auth,
-        "auth_score": auth_score,
-        "received": parsed_received,
-        "flags": unique_list(flags),
-        "reasons": unique_list(reasons),
-        "is_spoofed": bool(flags),
-    }
+                ip_obj = ipaddress.ip_address(origin_ip)
+                if (
+                    ip_obj.is_private
+                    and from_domain
+                    and not is_domain_whitelisted(from_domain)
+                ):
+                    flags.append("origin_private_ip")
+                    reasons.append("Email origin IP is private")
+            except Exception:
+                pass
+
+        auth_score = compute_auth_technical_score(parsed_auth)
+        if auth_score.get("fail_count", 0) > 0:
+            reasons.append(f"auth_technical_score:{auth_score['score']}")
+
+        return {
+            "from_domain": from_domain,
+            "reply_to_domain": reply_to_domain,
+            "auth": parsed_auth,
+            "auth_score": auth_score,
+            "received": parsed_received,
+            "flags": unique_list(flags),
+            "reasons": unique_list(reasons),
+            "is_spoofed": bool(flags),
+        }
 
 
 def check_domain_consistency(
     sender_email: Optional[str], links: Sequence[str]
 ) -> Dict[str, Any]:
-    sender_domain = get_domain_from_email(sender_email)
-    sender_brand = get_brand_for_domain(sender_domain)
+    sender_domain = u.get_domain_from_email(sender_email)
+    sender_brand = get_brand_for_domain_cached(sender_domain)
     mismatches: List[Dict[str, Any]] = []
     suspicious_links_details: List[Dict[str, Any]] = []
 
     for link in links or []:
-        link_domain = get_domain(link)
-        link_brand = get_brand_for_domain(link_domain)
+        link_domain = u.get_domain(link)
+        link_brand = get_brand_for_domain_cached(link_domain)
         analysis = analyze_url_features(link, brand=sender_brand)
         det = detect_suspicious_domain(link, sender_brand)
 
@@ -1874,7 +1757,7 @@ def check_domain_consistency(
             continue
 
         if sender_brand and not link_brand:
-            if is_shortener(link) or is_ip_url(link):
+            if u.is_shortener(link) or u.is_ip_url(link):
                 mismatches.append(
                     {"link": link, "domain": link_domain, "reason": "impersonation"}
                 )
@@ -1930,187 +1813,8 @@ def check_domain_consistency(
 
 
 # ---------------------------------------------------------------------
-# Scoring
+# High-level analysis
 # ---------------------------------------------------------------------
-def contextual_keyword_score(
-    text: str,
-    links: Optional[Sequence[str]] = None,
-    html_text: Optional[str] = None,
-    hidden_text: Optional[Sequence[str]] = None,
-) -> int:
-    if not text and not html_text and not hidden_text:
-        return 0
-
-    combined_text = text or ""
-    if html_text:
-        combined_text += "\n" + _extract_visible_text_from_html(html_text)
-    if hidden_text:
-        combined_text += "\n" + "\n".join(hidden_text)
-
-    links = list(links or extract_links(combined_text))
-    matched = get_matched_phrases(combined_text)
-    score = 0
-
-    flagged_links = flag_suspicious_links(links)
-    flagged_link_count = len(flagged_links)
-    pii_hits = detect_pii_requests(combined_text)
-    brand_tokens = _build_brand_tokens()
-
-    for phrase in matched:
-        base = PHRASE_WEIGHTS.get(phrase, 0)
-        occ = _phrase_occurrences(combined_text, phrase)
-        freq_bonus = 0
-        if occ > 1:
-            freq_bonus = min(int(base * 0.5 * (occ - 1)), int(base * 2.0))
-        category = _PHRASE_TO_CATEGORY.get(phrase)
-        multiplier = float(KEYWORD_MULTIPLIERS.get(category, 1.0))
-
-        contribution = int((base + freq_bonus) * multiplier)
-        if any(
-            brand
-            in _normalize_text(
-                combined_text[
-                    max(
-                        0, combined_text.lower().find(phrase) - 50
-                    ) : combined_text.lower().find(phrase)
-                    + len(phrase)
-                    + 50
-                ]
-            )
-            for brand in brand_tokens
-            if phrase in _normalize_text(combined_text)
-        ):
-            contribution = int(contribution * 1.6)
-        if category == "keyword_urgency" and (flagged_link_count > 0 or pii_hits):
-            contribution = int(contribution * 1.4)
-        if category == "keyword_brand":
-            contribution = int(contribution * 1.25)
-
-        score += contribution
-
-    urgency_phrases = set(CATEGORIES.get("keyword_urgency", []))
-    high_phrases = set(CATEGORIES.get("keyword_high", []))
-    score += len(urgency_phrases & matched) * 12
-    score += len(high_phrases & matched) * 18
-
-    if pii_hits:
-        score += len(pii_hits) * 30
-    if flagged_link_count:
-        score += flagged_link_count * 28
-
-    for l in links:
-        if is_shortener(l):
-            score += 10
-        dom = get_domain(l)
-        candidate_brand = get_brand_for_domain(dom)
-        if candidate_brand is None:
-            for t in list(brand_tokens)[:20]:
-                if t and t in dom:
-                    candidate_brand = t
-                    break
-        if candidate_brand:
-            try:
-                homog = detect_homograph(dom, candidate_brand)
-                if homog.get("mixed_scripts"):
-                    score += 30
-                if homog.get("matches_brand") and homog.get("puny_decoded"):
-                    score += 22
-                if (
-                    homog.get("brand_similarity")
-                    and homog["brand_similarity"].get("score", 0) >= 85
-                ):
-                    score += 12
-            except Exception:
-                pass
-
-        feat = compute_url_feature_breakdown(l, sender_brand=candidate_brand)
-        if feat.get("percent_encoding_count", 0) >= 2 or feat.get(
-            "has_invalid_percent_encoding"
-        ):
-            score += 8
-        if feat.get("subdomain_count", 0) >= 3:
-            score += 6
-        if feat.get("length", 0) > 120:
-            score += 5
-
-        bs = detect_brand_stuffing(l, candidate_brand)
-        if bs.get("score"):
-            score += int(bs["score"])
-
-    # Hidden content is often a strong indicator of deliberate evasion.
-    if hidden_text:
-        hidden_norm = " ".join(hidden_text).lower()
-        if any(
-            k in hidden_norm
-            for k in (
-                "credential harvest",
-                "mfa fatigue",
-                "password reset",
-                "verify your identity",
-            )
-        ):
-            score += 35
-        if len(hidden_text) > 0:
-            score += min(20, 5 * len(hidden_text))
-
-    return int(min(max(score, 0), 10000))
-
-
-def compute_nlp_score(
-    text: str, html_text: Optional[str] = None
-) -> Tuple[int, Set[str]]:
-    combined = text or ""
-    if html_text:
-        combined += "\n" + _extract_visible_text_from_html(html_text)
-    score = contextual_keyword_score(combined, html_text=html_text)
-    matched = get_matched_phrases(combined)
-    return score, matched
-
-
-def compute_nlp_score_details(
-    text: str, html_text: Optional[str] = None
-) -> Dict[str, Any]:
-    links = extract_links(text or "")
-    matched = get_matched_phrases(text or "")
-    hidden = extract_hidden_html_text(html_text or "") if html_text else []
-    score = contextual_keyword_score(
-        text or "", links, html_text=html_text, hidden_text=hidden
-    )
-    flagged = flag_suspicious_links(links)
-    pii_hits = detect_pii_requests(text or "")
-    social = analyze_social_engineering_signals(
-        text or "", html_text=html_text, hidden_text=hidden, links=links
-    )
-
-    brand_stuffing_list = []
-    short_hints = []
-    url_features = []
-
-    for l in links:
-        dom = get_domain(l)
-        brand_guess = get_brand_for_domain(dom)
-        bs = detect_brand_stuffing(l, brand_guess)
-        if bs.get("count", 0) > 1:
-            brand_stuffing_list.append({"url": l, "details": bs})
-        short_hints.append({"url": l, "short_hint": short_link_expand_hint(l)})
-        url_features.append(
-            {"url": l, "features": compute_url_feature_breakdown(l, brand_guess)}
-        )
-
-    return {
-        "score": score,
-        "matched_phrases": matched,
-        "links": links,
-        "flagged_links": list(flagged),
-        "pii_hits": list(pii_hits),
-        "hidden_html_text": hidden,
-        "social_engineering": social,
-        "brand_stuffing": brand_stuffing_list,
-        "short_link_hints": short_hints,
-        "url_features": url_features,
-    }
-
-
 def analyze_email_rules_from_raw(raw_email: bytes) -> Dict[str, Any]:
     artifacts = extract_email_artifacts_from_raw(raw_email)
     attachments = parse_attachments_from_raw(raw_email)
@@ -2123,9 +1827,12 @@ def analyze_email_rules_from_raw(raw_email: bytes) -> Dict[str, Any]:
     combined_text = plain_text + "\n" + _extract_visible_text_from_html(html_text)
 
     nlp = compute_nlp_score_details(combined_text, html_text=html_text)
+
+    # Hidden text is only used for additional risk when it is actually coercive.
     if hidden:
-        hidden_score = contextual_keyword_score("\n".join(hidden), links=links)
-        nlp["score"] = min(10000, nlp["score"] + hidden_score)
+        hidden_score, _ = _hidden_html_risk_score(html_text, hidden)
+        if hidden_score:
+            nlp["score"] = min(10000, nlp["score"] + hidden_score)
 
     return {
         "artifacts": artifacts,
@@ -2138,14 +1845,9 @@ def analyze_email_rules_from_raw(raw_email: bytes) -> Dict[str, Any]:
     }
 
 
-# Legacy alias kept for compatibility
-def compute_nlp_score_with_details(
-    text: str, html_text: Optional[str] = None
-) -> Dict[str, Any]:
-    return compute_nlp_score_details(text, html_text=html_text)
-
-
-# Expose module-level variables
+# ---------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------
 __all__ = [
     "ALL_CATEGORIES",
     "ALL_PHRASE_WEIGHTS",

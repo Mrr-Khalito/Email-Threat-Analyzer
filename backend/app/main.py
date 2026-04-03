@@ -5,7 +5,7 @@ import logging
 import os
 import time
 from contextlib import asynccontextmanager, suppress
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from fastapi import FastAPI, File, HTTPException, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -16,21 +16,35 @@ from app.distilbert_model import initialize_distilbert_model, shutdown_distilber
 
 logger = logging.getLogger(__name__)
 
-# -----------------------------
+# ---------------------------------------------------------------------
 # Configuration
-# -----------------------------
-MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(1_048_576)))
-MAX_EMAIL_TEXT_CHARS = int(os.getenv("MAX_EMAIL_TEXT_CHARS", str(250_000)))
+# ---------------------------------------------------------------------
 
-MODEL_STARTUP_TIMEOUT_SECONDS = int(os.getenv("MODEL_STARTUP_TIMEOUT_SECONDS", "180"))
-MODEL_REQUEST_WAIT_SECONDS = int(os.getenv("MODEL_REQUEST_WAIT_SECONDS", "30"))
-MODEL_VERBOSE = os.getenv("MODEL_VERBOSE", "false").lower() in {
-    "1",
-    "true",
-    "yes",
-    "on",
-}
-MODEL_WARMUP = os.getenv("MODEL_WARMUP", "true").lower() in {"1", "true", "yes", "on"}
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        return int(float(raw))
+    except Exception:
+        return default
+
+
+MAX_UPLOAD_BYTES = max(1, _env_int("MAX_UPLOAD_BYTES", 1_048_576))
+MAX_EMAIL_TEXT_CHARS = max(1, _env_int("MAX_EMAIL_TEXT_CHARS", 250_000))
+
+MODEL_STARTUP_TIMEOUT_SECONDS = max(1, _env_int("MODEL_STARTUP_TIMEOUT_SECONDS", 180))
+MODEL_REQUEST_WAIT_SECONDS = max(1, _env_int("MODEL_REQUEST_WAIT_SECONDS", 30))
+MODEL_VERBOSE = _env_bool("MODEL_VERBOSE", False)
+MODEL_WARMUP = _env_bool("MODEL_WARMUP", True)
 
 ALLOWED_ORIGINS = [
     origin.strip()
@@ -43,19 +57,25 @@ ALLOWED_ORIGINS = [
 if not ALLOWED_ORIGINS:
     ALLOWED_ORIGINS = ["*"]
 
+API_TITLE = os.getenv("API_TITLE", "Email Threat Analyzer API")
+API_VERSION = os.getenv("API_VERSION", "1.0.0")
 
-# -----------------------------
+# ---------------------------------------------------------------------
 # Schemas
-# -----------------------------
+# ---------------------------------------------------------------------
+
+
 class EmailRequest(BaseModel):
     email_text: str = Field(
-        ..., min_length=1, description="Raw email text or .eml content"
+        ..., min_length=1, description="Raw email text or the contents of an .eml file"
     )
 
 
-# -----------------------------
-# Helpers
-# -----------------------------
+# ---------------------------------------------------------------------
+# Internal helpers
+# ---------------------------------------------------------------------
+
+
 def _model_status(app: FastAPI) -> str:
     if getattr(app.state, "model_ready", False):
         return "ready"
@@ -64,6 +84,28 @@ def _model_status(app: FastAPI) -> str:
     if getattr(app.state, "model_error", None):
         return "error"
     return "not_loaded"
+
+
+def _model_info(app: FastAPI) -> Dict[str, Any]:
+    model = getattr(app.state, "distilbert_model", None)
+    return {
+        "model_path": (
+            str(model.model_path)
+            if model is not None and getattr(model, "model_path", None) is not None
+            else None
+        ),
+        "device": str(getattr(model, "device", None)) if model is not None else None,
+        "available": (
+            bool(getattr(model, "available", False)) if model is not None else False
+        ),
+        "threshold": (
+            float(getattr(model, "threshold", 0.0)) if model is not None else None
+        ),
+        "max_length": (
+            int(getattr(model, "max_length", 0)) if model is not None else None
+        ),
+        "load_error": getattr(model, "load_error", None) if model is not None else None,
+    }
 
 
 async def _load_model(app: FastAPI) -> None:
@@ -78,20 +120,24 @@ async def _load_model(app: FastAPI) -> None:
             MODEL_WARMUP,
         )
         app.state.distilbert_model = model
-        app.state.model_ready = model is not None
+        app.state.model_ready = bool(
+            model is not None and getattr(model, "available", False)
+        )
 
         if app.state.model_ready:
             logger.info("DistilBERT model preloaded and ready.")
         else:
-            app.state.model_error = "Model initialization returned None."
-            logger.warning("DistilBERT model did not initialize successfully.")
+            reason = getattr(model, "load_error", None) if model is not None else None
+            app.state.model_error = (
+                reason or "Model initialization returned unavailable."
+            )
+            logger.warning("DistilBERT model is unavailable: %s", app.state.model_error)
 
     except Exception as exc:
         app.state.distilbert_model = None
         app.state.model_ready = False
         app.state.model_error = str(exc)
         logger.exception("Failed to initialize DistilBERT model")
-
     finally:
         app.state.model_loading = False
         app.state.model_finished_at = time.monotonic()
@@ -133,9 +179,58 @@ async def _run_analysis(email_text: str) -> Dict[str, Any]:
     return await asyncio.to_thread(analyze_email, email_text)
 
 
-# -----------------------------
+def _decode_upload_bytes(data: bytes) -> str:
+    if not data:
+        return ""
+
+    # Keep the first pass permissive for raw .eml messages.
+    for encoding in ("utf-8-sig", "utf-8", "latin-1"):
+        try:
+            text = data.decode(encoding)
+            if text.strip():
+                return text
+        except Exception:
+            continue
+
+    return data.decode("utf-8", errors="replace")
+
+
+async def _extract_email_text_from_upload(file: UploadFile) -> str:
+    content_bytes = await file.read()
+
+    if not content_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded file is empty",
+        )
+
+    if len(content_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"File too large (max {MAX_UPLOAD_BYTES} bytes)",
+        )
+
+    email_text = _decode_upload_bytes(content_bytes).strip()
+    if not email_text:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded file did not contain readable email text",
+        )
+
+    if len(email_text) > MAX_EMAIL_TEXT_CHARS:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"Email content too large (max {MAX_EMAIL_TEXT_CHARS} characters)",
+        )
+
+    return email_text
+
+
+# ---------------------------------------------------------------------
 # Lifespan
-# -----------------------------
+# ---------------------------------------------------------------------
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Starting Email Threat Analyzer backend...")
@@ -158,7 +253,7 @@ async def lifespan(app: FastAPI):
         )
     except asyncio.TimeoutError:
         logger.warning(
-            "Model startup exceeded %s seconds; backend will continue while loading in background.",
+            "Model startup exceeded %s seconds; continuing while loading in background.",
             MODEL_STARTUP_TIMEOUT_SECONDS,
         )
     except Exception:
@@ -178,13 +273,17 @@ async def lifespan(app: FastAPI):
         shutdown_distilbert_model()
 
 
-# -----------------------------
+# ---------------------------------------------------------------------
 # App
-# -----------------------------
+# ---------------------------------------------------------------------
+
 app = FastAPI(
-    title="Email Threat Analyzer API",
-    description="Analyzes emails for phishing and suspicious content using rule-based and AI signals.",
-    version="1.0.0",
+    title=API_TITLE,
+    description=(
+        "Analyzes emails for phishing and suspicious content using "
+        "rule-based and AI signals."
+    ),
+    version=API_VERSION,
     lifespan=lifespan,
 )
 
@@ -197,9 +296,11 @@ app.add_middleware(
 )
 
 
-# -----------------------------
+# ---------------------------------------------------------------------
 # Routes
-# -----------------------------
+# ---------------------------------------------------------------------
+
+
 @app.get("/")
 async def root() -> Dict[str, str]:
     return {"message": "Email Threat Analyzer API is running"}
@@ -208,28 +309,18 @@ async def root() -> Dict[str, str]:
 @app.get("/health")
 async def health() -> Dict[str, Any]:
     model = getattr(app.state, "distilbert_model", None)
-
     return {
         "status": "ok",
         "model_status": _model_status(app),
         "model_ready": bool(getattr(app.state, "model_ready", False)),
         "model_loading": bool(getattr(app.state, "model_loading", False)),
         "model_error": getattr(app.state, "model_error", None),
-        "model_path": (
-            str(model.model_path)
-            if model is not None and hasattr(model, "model_path")
-            else None
-        ),
-        "device": (
-            str(model.device)
-            if model is not None and hasattr(model, "device")
-            else None
-        ),
         "uptime_seconds": (
             round(time.monotonic() - app.state.model_started_at, 2)
             if getattr(app.state, "model_started_at", None) is not None
             else None
         ),
+        "model": _model_info(app),
     }
 
 
@@ -242,6 +333,11 @@ async def ready() -> Dict[str, Any]:
             detail=error or "Model is not ready yet",
         )
     return {"status": "ready"}
+
+
+@app.get("/version")
+async def version() -> Dict[str, str]:
+    return {"version": API_VERSION}
 
 
 @app.post("/analyze")
@@ -277,7 +373,6 @@ async def analyze(request: EmailRequest) -> Dict[str, Any]:
 @app.post("/analyze-file")
 async def analyze_file(file: UploadFile = File(...)) -> Dict[str, Any]:
     filename = file.filename or ""
-
     if not filename.lower().endswith((".txt", ".eml")):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -287,36 +382,8 @@ async def analyze_file(file: UploadFile = File(...)) -> Dict[str, Any]:
     await _wait_for_model_ready(app, MODEL_REQUEST_WAIT_SECONDS)
 
     try:
-        content_bytes = await file.read()
-
-        if not content_bytes:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Uploaded file is empty",
-            )
-
-        if len(content_bytes) > MAX_UPLOAD_BYTES:
-            raise HTTPException(
-                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                detail=f"File too large (max {MAX_UPLOAD_BYTES} bytes)",
-            )
-
-        email_text = content_bytes.decode("utf-8", errors="replace").strip()
-
-        if not email_text:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Uploaded file did not contain readable email text",
-            )
-
-        if len(email_text) > MAX_EMAIL_TEXT_CHARS:
-            raise HTTPException(
-                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                detail=f"Email content too large (max {MAX_EMAIL_TEXT_CHARS} characters)",
-            )
-
+        email_text = await _extract_email_text_from_upload(file)
         return await _run_analysis(email_text)
-
     except HTTPException:
         raise
     except Exception as exc:
@@ -325,3 +392,39 @@ async def analyze_file(file: UploadFile = File(...)) -> Dict[str, Any]:
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"File analysis failed: {exc}",
         ) from exc
+    finally:
+        with suppress(Exception):
+            await file.close()
+
+
+@app.post("/analyze-text")
+async def analyze_text(request: EmailRequest) -> Dict[str, Any]:
+    # Explicit alias for clients that prefer text semantics.
+    return await analyze(request)
+
+
+@app.get("/model")
+async def model_status() -> Dict[str, Any]:
+    return {
+        "status": _model_status(app),
+        "ready": bool(getattr(app.state, "model_ready", False)),
+        "loading": bool(getattr(app.state, "model_loading", False)),
+        "error": getattr(app.state, "model_error", None),
+        "info": _model_info(app),
+    }
+
+
+# ---------------------------------------------------------------------
+# Optional local entrypoint
+# ---------------------------------------------------------------------
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(
+        "app.main:app",
+        host=os.getenv("HOST", "0.0.0.0"),
+        port=_env_int("PORT", 8000),
+        reload=_env_bool("RELOAD", False),
+        log_level=os.getenv("LOG_LEVEL", "info").lower(),
+    )

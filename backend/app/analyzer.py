@@ -1,4 +1,3 @@
-# app/analyzer.py
 from __future__ import annotations
 
 import logging
@@ -183,7 +182,6 @@ def _normalize_email_date(date_value: Any) -> Optional[str]:
 
 
 class _VisibleTextExtractor(HTMLParser):
-
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.visible_chunks: List[str] = []
@@ -274,6 +272,45 @@ def _extract_visible_and_hidden_html(html: str) -> Tuple[str, List[str]]:
                 regex_hidden.append(cleaned)
 
     return visible, _unique_preserve(hidden + regex_hidden)
+
+
+def _has_mostly_benign_hidden_html(html: str, hidden_texts: List[str]) -> bool:
+    if not html:
+        return True
+    if not hidden_texts:
+        return True
+
+    html_l = html.lower()
+    benign_markers = (
+        "display:none",
+        "visibility:hidden",
+        "font-size:0",
+        "opacity:0",
+        "aria-hidden",
+        "cid:",
+    )
+    has_layout_markers = any(marker in html_l for marker in benign_markers)
+
+    suspicious_markers = (
+        "password",
+        "login",
+        "verify",
+        "otp",
+        "mfa",
+        "confirm",
+        "account",
+        "urgent",
+        "suspended",
+        "payment",
+        "invoice",
+        "reset",
+        "security",
+        "credential",
+    )
+    hidden_joined = " ".join(hidden_texts).lower()
+    has_suspicious_hidden_content = any(m in hidden_joined for m in suspicious_markers)
+
+    return has_layout_markers and not has_suspicious_hidden_content
 
 
 def extract_email_headers(email_text: str) -> Dict[str, Any]:
@@ -447,18 +484,17 @@ def analyze_email_content(
     html_mentions_qr = bool(_QR_HINT_RE.search(html_visible_text or ""))
     plain_mentions_qr = bool(_QR_HINT_RE.search(plain_text or ""))
 
+    # Hidden HTML should not be treated as suspicious on its own.
+    hidden_signal = False
+    if hidden_html_texts:
+        hidden_signal = not _has_mostly_benign_hidden_html(
+            html="\n".join(body.get("html_parts") or []), hidden_texts=hidden_html_texts
+        )
+
     quishing_risk = bool(
         (qr_mentions and inline_images)
         or (hidden_contains_qr and inline_images)
         or any(h == "qr_named_image_attachment" for h in image_hints)
-    )
-
-    hidden_signal = bool(hidden_html_texts) or bool(
-        re.search(
-            r"display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0|font-size\s*:\s*0",
-            raw_email or "",
-            flags=re.IGNORECASE,
-        )
     )
 
     return {
@@ -485,8 +521,8 @@ def extract_attachments_from_text(email_text: str) -> Optional[List[Dict[str, An
             filename = str(att.get("filename") or "")
             content_type = str(att.get("content_type") or "application/octet-stream")
             size_bytes = att.get("size")
-            size_label = None
 
+            size_label = None
             if isinstance(size_bytes, int):
                 if size_bytes >= 1024 * 1024:
                     size_label = f"{round(size_bytes / (1024 * 1024), 2)} MB"
@@ -700,7 +736,6 @@ def generate_recommendations(
         out.sort(key=lambda x: (severity_rank.get(x[:1], 3), x))
         return out[:max_recommendations]
 
-    # Clean no-risk case
     if risk_score == 0:
         no_mismatches = not (domain_check.get("mismatches") or [])
         no_header_flags = not (header_spoof.get("flags") or [])
@@ -749,13 +784,11 @@ def generate_recommendations(
                 )
             ]
 
-    # Header / sender consistency
     sender = header_value("from", "From")
     reply_to = header_value("replyTo", "reply-to", "Reply-To")
     if sender and reply_to and sender != reply_to:
         add("warning", "Sender address differs from Reply-To — possible spoofing.")
 
-    # Domain and link mismatches
     mismatches = domain_check.get("mismatches", []) or []
     if mismatches:
         add(
@@ -788,7 +821,6 @@ def generate_recommendations(
                         "warning", "A link appears inconsistent with the sender domain."
                     )
 
-    # Authentication / header integrity
     try:
         auth_score = header_spoof.get("auth_score", {}) if header_spoof else {}
         fail_count = (
@@ -817,11 +849,10 @@ def generate_recommendations(
     except Exception:
         pass
 
-    # Content analysis
     if content_analysis.get("hidden_html_detected"):
         add(
             "warning",
-            "Hidden HTML text was detected — phishing content may be concealed.",
+            "Hidden HTML contains suspicious content — review the message carefully.",
         )
     if content_analysis.get("quishing_risk"):
         add(
@@ -829,7 +860,6 @@ def generate_recommendations(
             "QR-phishing indicators were detected — do not scan QR codes from this email.",
         )
 
-    # Overall risk guidance
     risk_label_norm = _safe_lower(risk_label)
     if risk_label_norm in {"critical", "high"}:
         add(
@@ -848,7 +878,6 @@ def generate_recommendations(
     else:
         add("info", "No strong automated threat indicators were detected.")
 
-    # Link-level guidance with reduced noise
     ip_seen = False
     http_seen = False
     short_seen = False
@@ -909,7 +938,6 @@ def generate_recommendations(
             add("warning", f"Link {url} may be attempting brand impersonation.")
             brand_impostor_seen = True
 
-    # Keyword-based credential warning
     high_risk_keywords = {"password", "login", "verify", "credentials", "bank"}
     matched_tokens: Set[str] = set()
     for phrase in suspicious_words or []:
@@ -972,7 +1000,6 @@ def _build_scores_block(scores: Dict[str, Any]) -> Dict[str, Any]:
         "ai": _coerce_int(scores.get("ai_score", 0)),
     }
 
-    # Support both the new adaptive keys and the legacy frontend keys.
     rule_weight = float(weights.get("rule_weight", weights.get("rules", 0.0)) or 0.0)
     ai_weight = float(weights.get("ai_weight", weights.get("ai", 0.0)) or 0.0)
 

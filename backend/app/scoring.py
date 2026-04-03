@@ -1,20 +1,20 @@
 from __future__ import annotations
 
-import ipaddress
 import json
+import ipaddress
 import logging
+import math
 import re
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
 DATA_PATH = Path(__file__).resolve().parent.parent / "data" / "datasets.json"
-
 MAX_SCORE = 100
 
-# Legacy constants kept only for compatibility/readability.
+# Legacy constants retained for compatibility with existing callers.
 RULE_WEIGHT = 0.58
 AI_WEIGHT = 0.42
 
@@ -31,63 +31,33 @@ ATTACH_MAX = 30
 LINGUISTIC_MAX = 35
 
 # -------------------------------------------------------------------
-# CONFIG LOADING
+# DATA LOADING
 # -------------------------------------------------------------------
+
+
+def _load_json(path: Path) -> Dict[str, Any]:
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+    except Exception as exc:
+        logger.debug("Failed to load %s: %s", path, exc)
+        return {}
+
 
 try:
-    with open(DATA_PATH, "r", encoding="utf-8") as f:
-        _RAW_DATA = json.load(f)
-        _DATA = _RAW_DATA.get("rules", {})
-except Exception as e:
-    logger.error("Failed to load datasets.json: %s", e)
+    _RAW_DATA = _load_json(DATA_PATH)
+    _DATA = _RAW_DATA.get("rules", {}) if isinstance(_RAW_DATA, dict) else {}
+    if not isinstance(_DATA, dict):
+        _DATA = {}
+except Exception as exc:
+    logger.error("Failed to load datasets.json: %s", exc)
     _DATA = {}
-
-# -------------------------------------------------------------------
-# IMPORTS
-# -------------------------------------------------------------------
-
-from app.nlp_rules import (  # noqa: E402
-    ALL_CATEGORIES,
-    compute_nlp_score,
-    detect_pii_requests,
-    flag_suspicious_links,
-)
-
-from app.utils import (  # noqa: E402
-    check_domain_consistency,
-    check_header_spoof,
-    detect_suspicious_domain,
-    get_domain,
-    is_ip_url,
-    is_plain_http,
-    is_shortener,
-    normalize_url,
-)
-
-# -------------------------------------------------------------------
-# OPTIONAL DISTILBERT IMPORT
-# -------------------------------------------------------------------
-
-
-@lru_cache(maxsize=1)
-def _get_distilbert_model_loader():
-    try:
-        from app.distilbert_model import get_distilbert_model
-
-        return get_distilbert_model
-    except Exception as exc:
-        logger.warning("DistilBERT loader unavailable: %s", exc)
-        return None
-
-
-# -------------------------------------------------------------------
-# DATA ACCESS HELPERS
-# -------------------------------------------------------------------
 
 
 def _set(key: str) -> Set[str]:
     value = _DATA.get(key, [])
-    return set(value) if isinstance(value, list) else set()
+    return {str(v).strip().lower() for v in value} if isinstance(value, list) else set()
 
 
 def _dict(key: str) -> Dict[str, Any]:
@@ -111,18 +81,41 @@ _EVIDENCE_WEIGHTS = _dict("EVIDENCE_WEIGHTS")
 _EVIDENCE_SCALES = _dict("EVIDENCE_SCALES")
 TAG_WEIGHTS = _dict("TAG_WEIGHTS")
 
-REQUIRED_KEYS = [
+_REQUIRED_KEYS = [
     "HIGH_RISK_EXTENSIONS",
     "SUSPICIOUS_FILENAME_KEYWORDS",
     "DOMAIN_REASON_WEIGHTS",
     "EVIDENCE_WEIGHTS",
     "TAG_WEIGHTS",
 ]
-
-for key in REQUIRED_KEYS:
+for key in _REQUIRED_KEYS:
     if key not in _DATA:
-        logger.warning("[CONFIG WARNING] Missing key in datasets.json: %s", key)
+        logger.warning("datasets.json is missing key: %s", key)
 
+# -------------------------------------------------------------------
+# EXTERNAL MODULES
+# -------------------------------------------------------------------
+
+from app.nlp_rules import (  # noqa: E402
+    ALL_CATEGORIES,
+    analyze_social_engineering_signals,
+    compute_nlp_score,
+    detect_pii_requests,
+    flag_suspicious_links,
+)
+
+from app.utils import (  # noqa: E402
+    check_domain_consistency,
+    check_header_spoof,
+    detect_suspicious_domain,
+    extract_links,
+    get_brand_for_domain,
+    get_domain,
+    is_ip_url,
+    is_plain_http,
+    is_shortener,
+    normalize_url,
+)
 
 # -------------------------------------------------------------------
 # GENERIC HELPERS
@@ -148,14 +141,14 @@ def _safe_int(value: Any, default: int = 0) -> int:
         return default
 
 
-def _dedupe_preserve_order(items: List[str]) -> List[str]:
+def _dedupe_preserve_order(items: Iterable[str]) -> List[str]:
     seen: Set[str] = set()
-    result: List[str] = []
+    out: List[str] = []
     for item in items:
-        if item not in seen:
+        if item and item not in seen:
             seen.add(item)
-            result.append(item)
-    return result
+            out.append(item)
+    return out
 
 
 def _normalize_link(link: str) -> str:
@@ -165,10 +158,6 @@ def _normalize_link(link: str) -> str:
         return link or ""
 
 
-def _normalize_tag(tag: str) -> str:
-    return _safe_lower(tag)
-
-
 def _domain_from_link(link: str) -> str:
     try:
         return get_domain(link) or ""
@@ -176,100 +165,67 @@ def _domain_from_link(link: str) -> str:
         return ""
 
 
-def _extract_reason_items(domain_mismatches: List[Dict[str, Any]]) -> Set[str]:
-    reasons: Set[str] = set()
-    for mm in domain_mismatches or []:
-        reason = mm.get("reason")
-        if reason:
-            reasons.add(_safe_lower(reason))
-    return reasons
+def _normalize_domain(domain: Optional[str]) -> str:
+    d = _safe_lower(domain)
+    if d.startswith("www."):
+        d = d[4:]
+    return d.strip(".")
 
 
-def _score_tags(tags: List[str]) -> int:
-    total = 0
-    for raw in tags:
-        tag = _normalize_tag(raw)
-        total += _safe_int(TAG_WEIGHTS.get(tag, 12), 12)
-    return min(total, MAX_SCORE)
+def _entropy(s: str) -> float:
+    if not s:
+        return 0.0
+    counts: Dict[str, int] = {}
+    for ch in s:
+        counts[ch] = counts.get(ch, 0) + 1
+    total = len(s)
+    ent = 0.0
+    for c in counts.values():
+        p = c / total
+        ent -= p * math.log2(p)
+    return round(ent, 4)
 
 
 def _keyword_hits(text: str, keywords: Set[str]) -> int:
     text_l = text.lower()
-    return sum(1 for kw in keywords if kw in text_l)
+    return sum(1 for kw in keywords if kw and kw in text_l)
 
 
-def _regex_any(patterns: List[str], text: str) -> int:
+def _regex_any(patterns: Sequence[str], text: str) -> int:
     text_l = text.lower()
     return sum(1 for pat in patterns if re.search(pat, text_l, flags=re.IGNORECASE))
+
+
+def _count_percent_sequences(s: str) -> int:
+    return len(re.findall(r"%[0-9A-Fa-f]{2}", s or ""))
 
 
 def _looks_like_unicode_domain(text: str) -> bool:
     if not isinstance(text, str) or not text:
         return False
-
     lowered = text.lower()
     if "xn--" in lowered:
         return True
-
     candidates = re.findall(
-        r"""(?:https?://|www\.)[^\s<>'"]+|[^\s<>'"]+\.[a-zA-Z]{2,}""",
-        text,
+        r"(?:https?://|www\.)[^\s<>'\"]+|[^\s<>'\"]+\.[a-zA-Z]{2,}", text
     )
     for candidate in candidates:
-        try:
-            host = get_domain(candidate) or candidate
-        except Exception:
-            host = candidate
+        host = get_domain(candidate) or candidate
         if any(ord(ch) > 127 for ch in host):
             return True
-
     return False
 
 
-def _qr_signal_score(
-    email_text: str,
-    attachments: Optional[List[Any]] = None,
-    links: Optional[List[str]] = None,
-) -> int:
-    text_l = email_text.lower() if isinstance(email_text, str) else ""
-    score = 0
+def _summarize_reason_set(reasons: Iterable[str]) -> Set[str]:
+    out: Set[str] = set()
+    for reason in reasons:
+        if reason:
+            out.add(_safe_lower(reason))
+    return out
 
-    if any(phrase in text_l for phrase in QR_PHRASES):
-        score = max(score, 58)
 
-    if re.search(
-        r"\bqr\s*code\b|\bquishing\b|\bscan\s+(?:the\s+)?code\b|\bscan\s+qr\b",
-        text_l,
-        flags=re.IGNORECASE,
-    ):
-        score = max(score, 72)
-
-    if re.search(r"\bscan\b", text_l, flags=re.IGNORECASE) and re.search(
-        r"\b(link|login|verify|invoice|payment|account)\b", text_l, flags=re.IGNORECASE
-    ):
-        score = max(score, 62)
-
-    if attachments:
-        for att in attachments:
-            filename = ""
-            if isinstance(att, dict):
-                filename = str(att.get("filename") or att.get("name") or "")
-                if bool(att.get("qr_phishing_risk") or att.get("qr_detected")):
-                    score = max(score, 80)
-            else:
-                filename = str(att or "")
-
-            lower_name = filename.lower()
-            if "qr" in lower_name or "scan" in lower_name or "barcode" in lower_name:
-                score = max(score, 68)
-
-    if links:
-        for link in links:
-            link_l = str(link).lower()
-            if "qr" in link_l or "scan" in link_l or "barcode" in link_l:
-                score = max(score, 60)
-
-    return clamp_score(score)
+def _safe_reason_weight(reason: str, default: int = 10) -> int:
+    return _safe_int(DOMAIN_REASON_WEIGHTS.get(reason, default), default)
 
 
 # -------------------------------------------------------------------
@@ -278,10 +234,6 @@ def _qr_signal_score(
 
 
 def _normalize_ai_prediction(prediction: Any) -> Dict[str, Any]:
-    """
-    Normalize model output into a stable shape:
-    score is always 0.0-1.0 probability of phishing.
-    """
     if not isinstance(prediction, dict):
         return {
             "source": "distilbert",
@@ -299,19 +251,18 @@ def _normalize_ai_prediction(prediction: Any) -> Dict[str, Any]:
         score_f = float(score_raw)
     except Exception:
         score_f = 0.0
-
     try:
-        confidence_f = float(confidence_raw)
+        conf_f = float(confidence_raw)
     except Exception:
-        confidence_f = score_f
+        conf_f = score_f
 
     if score_f > 1.0:
-        score_f = score_f / 100.0
-    if confidence_f > 1.0:
-        confidence_f = confidence_f / 100.0
+        score_f /= 100.0
+    if conf_f > 1.0:
+        conf_f /= 100.0
 
-    score_f = max(0.0, min(score_f, 1.0))
-    confidence_f = max(0.0, min(confidence_f, 1.0))
+    score_f = _clamp01(score_f)
+    conf_f = _clamp01(conf_f)
 
     label = _safe_lower(
         prediction.get("label") or prediction.get("prediction") or "unknown"
@@ -323,18 +274,14 @@ def _normalize_ai_prediction(prediction: Any) -> Dict[str, Any]:
     if not isinstance(raw_probs, dict):
         raw_probs = {"legit": round(1.0 - score_f, 4), "phishing": round(score_f, 4)}
     else:
-        legit_p = raw_probs.get("legit")
-        phish_p = raw_probs.get("phishing")
-
         try:
-            legit_f = float(legit_p) if legit_p is not None else 1.0 - score_f
-            phish_f = float(phish_p) if phish_p is not None else score_f
+            legit_f = float(raw_probs.get("legit", 1.0 - score_f))
+            phish_f = float(raw_probs.get("phishing", score_f))
         except Exception:
             legit_f, phish_f = 1.0 - score_f, score_f
-
         raw_probs = {
-            "legit": round(max(0.0, min(legit_f, 1.0)), 4),
-            "phishing": round(max(0.0, min(phish_f, 1.0)), 4),
+            "legit": round(_clamp01(legit_f), 4),
+            "phishing": round(_clamp01(phish_f), 4),
         }
 
     reasons = prediction.get("reasons")
@@ -345,15 +292,24 @@ def _normalize_ai_prediction(prediction: Any) -> Dict[str, Any]:
         "source": prediction.get("source", "distilbert"),
         "label": label,
         "score": round(score_f, 4),
-        "confidence": round(confidence_f, 4),
+        "confidence": round(conf_f, 4),
         "raw_probs": raw_probs,
         "reasons": reasons,
     }
-
     if "debug" in prediction:
         normalized["debug"] = prediction["debug"]
-
     return normalized
+
+
+@lru_cache(maxsize=1)
+def _get_distilbert_model_loader():
+    try:
+        from app.distilbert_model import get_distilbert_model
+
+        return get_distilbert_model
+    except Exception as exc:
+        logger.debug("DistilBERT loader unavailable: %s", exc)
+        return None
 
 
 def compute_ai_prediction(
@@ -361,7 +317,6 @@ def compute_ai_prediction(
     ai_prediction: Optional[Dict[str, Any]] = None,
     include_debug: bool = False,
 ) -> Dict[str, Any]:
-
     if ai_prediction is not None:
         pred = _normalize_ai_prediction(ai_prediction)
         if include_debug and "debug" not in pred:
@@ -409,12 +364,12 @@ def compute_ai_prediction(
 
 
 # -------------------------------------------------------------------
-# TECHNICAL SCORE
+# TECHNICAL / DOMAIN / HEADER SCORING
 # -------------------------------------------------------------------
 
 
 def compute_technical_score(
-    links: List[str],
+    links: Sequence[str],
     flagged_links: Optional[Set[str]] = None,
     sender_brand: Optional[str] = None,
     domain_mismatches: Optional[List[Dict[str, Any]]] = None,
@@ -448,8 +403,8 @@ def compute_technical_score(
         "other_suspicious": set(),
     }
 
-    per_link_legacy_scores: List[int] = []
     mismatch_map: Dict[str, List[str]] = {}
+    per_link_scores: List[int] = []
 
     for mm in domain_mismatches:
         link = mm.get("link")
@@ -462,107 +417,102 @@ def compute_technical_score(
     for link in links:
         norm_link = _normalize_link(link)
         domain = _domain_from_link(norm_link)
-
         try:
             det = detect_suspicious_domain(norm_link, sender_brand)
         except Exception:
             det = {"tags": [], "reasons": []}
 
-        tags_legacy = [_normalize_tag(t) for t in (det.get("tags") or [])]
-        tags_legacy.extend(mismatch_map.get(norm_link, []))
-        tags_legacy = _dedupe_preserve_order([t for t in tags_legacy if t])
-        per_link_legacy_scores.append(_score_tags(tags_legacy))
-
         tags = {_safe_lower(t) for t in (det.get("tags") or [])}
         reasons = {_safe_lower(r) for r in (det.get("reasons") or [])}
+        combined = list(tags | reasons | set(mismatch_map.get(norm_link, [])))
 
+        # Conservative per-link score based on severity of detected signals.
+        link_score = 0
         if norm_link in flagged_links:
-            evidence_sets["other_suspicious"].add(domain)
-
-        if any(t in {"blacklist", "blacklisted"} for t in tags):
+            link_score += 8
+        if "blacklist" in tags or "blacklisted" in reasons:
             evidence_sets["blacklist"].add(domain)
-
-        if any(t in {"ip", "ip_address"} for t in tags) or is_ip_url(norm_link):
+            link_score += 100
+        if "ip_address" in reasons or "ip" in tags or is_ip_url(norm_link):
             evidence_sets["ip"].add(domain)
-
+            link_score += 90
+        if "shortener" in reasons or "short" in tags or is_shortener(norm_link):
+            evidence_sets["short"].add(domain)
+            link_score += 55
+        if "suspicious_tld" in reasons or "tld" in tags:
+            evidence_sets["suspicious_tld"].add(domain)
+            link_score += 28
+        if "suspicious_keyword" in reasons or "suspicious_keyword" in tags:
+            evidence_sets["suspicious_keyword"].add(domain)
+            link_score += 24
+        if "qr" in tags or "qr_phishing" in tags or "quishing" in reasons:
+            evidence_sets["qr"].add(domain)
+            link_score += 40
         if (
-            any(
-                t in {"homograph", "homograph_brand", "mixed_scripts", "punycode"}
-                for t in tags
-            )
+            "homograph" in tags
             or "homograph" in reasons
             or "mixed_scripts" in reasons
-            or "punycode_detected" in reasons
+            or "punycode" in reasons
         ):
             evidence_sets["homograph"].add(domain)
-
+            link_score += 42
         if "digit_substitution" in tags or "digit_substitution" in reasons:
             evidence_sets["digit_substitution"].add(domain)
-
-        if any(t in {"short", "shortener"} for t in tags) or is_shortener(norm_link):
-            evidence_sets["short"].add(domain)
-
-        if any(t in {"tld", "suspicious_tld"} for t in tags) or any(
-            r in {"suspicious_tld", "tld"} for r in reasons
-        ):
-            evidence_sets["suspicious_tld"].add(domain)
-
-        if "suspicious_keyword" in tags or "suspicious_keyword" in reasons:
-            evidence_sets["suspicious_keyword"].add(domain)
-
-        if any(t in {"qr", "qr_phishing"} for t in tags) or any(
-            r in {"qr", "qr_phishing", "quishing"} for r in reasons
-        ):
-            evidence_sets["qr"].add(domain)
-
-        if any(
-            r in {"brand_mismatch", "impersonation", "link_brand_mismatch"}
-            for r in reasons
-        ) or any(
-            t in {"brand_mismatch", "impersonation", "link_brand_mismatch"}
-            for t in tags
+            link_score += 22
+        if (
+            "brand_mismatch" in tags
+            or "brand_mismatch" in reasons
+            or "impersonation" in reasons
         ):
             evidence_sets["brand_mismatch"].add(domain)
-
+            link_score += 28
         if is_plain_http(norm_link):
-            evidence_sets["other_suspicious"].add(domain)
+            link_score += 8
 
+        # Gentle boosts for obviously obfuscated URLs.
+        if len(norm_link) > 140:
+            link_score += 5
+        if _count_percent_sequences(norm_link) >= 2:
+            link_score += 7
+
+        # Aggregate any unhandled suspicious tag as low-severity evidence.
         handled = {
             "blacklist",
             "blacklisted",
             "ip",
             "ip_address",
+            "short",
+            "shortener",
+            "suspicious_tld",
+            "tld",
+            "suspicious_keyword",
             "homograph",
-            "homograph_brand",
             "mixed_scripts",
             "punycode",
             "digit_substitution",
-            "short",
-            "shortener",
-            "tld",
-            "suspicious_tld",
-            "suspicious_keyword",
             "brand_mismatch",
             "impersonation",
-            "link_brand_mismatch",
             "qr",
             "qr_phishing",
+            "quishing",
         }
-        for tag in tags:
-            if tag not in handled:
-                evidence_sets["other_suspicious"].add(domain)
+        if any(item not in handled for item in combined):
+            evidence_sets["other_suspicious"].add(domain)
+            link_score += 6
 
+        per_link_scores.append(clamp_score(link_score))
+
+    # Saturating evidence score rather than raw additive inflation.
     raw_total = 0.0
-    total_weight = sum(_EVIDENCE_WEIGHTS.values())
-
+    total_weight = 0.0
     for key, weight in _EVIDENCE_WEIGHTS.items():
+        total_weight += float(weight)
         count = len(evidence_sets.get(key, set()))
-        scale = max(1, _EVIDENCE_SCALES.get(key, 3))
-        raw_total += (min(count, scale) / float(scale)) * weight
+        scale = max(1, _safe_int(_EVIDENCE_SCALES.get(key, 3), 3))
+        raw_total += (min(count, scale) / float(scale)) * float(weight)
 
-    technical_score = (
-        (raw_total / float(total_weight)) * 100.0 if total_weight > 0 else 0.0
-    )
+    technical_score = (raw_total / total_weight) * 100.0 if total_weight > 0 else 0.0
+
     flags = {
         "ip_count": len(evidence_sets["ip"]),
         "short_count": len(evidence_sets["short"]),
@@ -571,11 +521,90 @@ def compute_technical_score(
         "qr_count": len(evidence_sets["qr"]),
     }
 
+    # Strong guardrails for severe indicators.
+    if flags["blacklist_count"] > 0:
+        technical_score = max(technical_score, 88)
+    if flags["ip_count"] > 0:
+        technical_score = max(technical_score, 72)
+    if flags["homograph_count"] > 0:
+        technical_score = max(technical_score, 68)
+    if flags["short_count"] > 0:
+        technical_score = max(technical_score, 54)
+    if flags["qr_count"] > 0:
+        technical_score = max(technical_score, 58)
+
     return (
         clamp_score(technical_score),
-        max(per_link_legacy_scores) if per_link_legacy_scores else 0,
+        max(per_link_scores) if per_link_scores else 0,
         flags,
     )
+
+
+def _compute_domain_penalty(
+    domain_mismatches: List[Dict[str, Any]],
+) -> Tuple[int, Set[str]]:
+    reasons = set()
+    penalty = 0
+    for mm in domain_mismatches or []:
+        reason = _safe_lower(mm.get("reason"))
+        if not reason:
+            continue
+        reasons.add(reason)
+        penalty += _safe_reason_weight(reason, 10)
+
+    if {
+        "homograph",
+        "digit_substitution",
+        "punycode_detected",
+        "mixed_scripts",
+    } & reasons:
+        penalty += 10
+    if (
+        "brand_mismatch" in reasons
+        and {"homograph", "digit_substitution", "punycode_detected"} & reasons
+    ):
+        penalty = max(penalty, 40)
+    return min(penalty, MAX_SCORE), reasons
+
+
+def _auth_from_headers(
+    from_header: Optional[str],
+    reply_to_header: Optional[str],
+    auth_results_header: Optional[str],
+    received_headers: Optional[Sequence[str]],
+) -> Dict[str, Any]:
+    payload = {"is_spoofed": False, "score": 0, "fail_count": 0, "details": {}}
+    if not any([from_header, reply_to_header, auth_results_header, received_headers]):
+        return payload
+
+    try:
+        result = check_header_spoof(
+            from_header,
+            reply_to_header,
+            auth_results_header,
+            list(received_headers or []),
+        )
+    except Exception:
+        return payload
+
+    if not isinstance(result, dict):
+        return payload
+
+    payload["is_spoofed"] = bool(result.get("is_spoofed", False))
+    auth_score = result.get("auth_score", {})
+    if isinstance(auth_score, dict):
+        payload["score"] = _safe_int(auth_score.get("score", 0), 0)
+        payload["fail_count"] = _safe_int(auth_score.get("fail_count", 0), 0)
+        payload["details"] = auth_score
+    else:
+        payload["score"] = _safe_int(result.get("score", 0), 0)
+        payload["fail_count"] = _safe_int(result.get("fail_count", 0), 0)
+
+    for key in ("spf", "dkim", "dmarc", "from_replyto_mismatch", "origin_private_ip"):
+        if key in result:
+            payload["details"][key] = result[key]
+
+    return payload
 
 
 # -------------------------------------------------------------------
@@ -587,7 +616,7 @@ def compute_attachment_score(attachments: Optional[List[Any]]) -> int:
     if not attachments:
         return 0
 
-    per_att_scores: List[int] = []
+    scores: List[int] = []
 
     for att in attachments:
         if isinstance(att, dict):
@@ -606,62 +635,54 @@ def compute_attachment_score(attachments: Optional[List[Any]]) -> int:
             is_double = False
             is_archive = file_ext in ARCHIVE_EXTS
             is_macro = file_ext in MACRO_ENABLED_EXTS
-            lower = filename.lower()
             suspicious_keywords = [
-                kw for kw in SUSPICIOUS_FILENAME_KEYWORDS if kw in lower
+                kw for kw in SUSPICIOUS_FILENAME_KEYWORDS if kw in filename.lower()
             ]
             archive_suspicious = is_archive and bool(suspicious_keywords)
             size_anomaly = False
-            qr_risk = "qr" in lower or "scan" in lower
+            qr_risk = any(tok in filename.lower() for tok in ("qr", "scan", "barcode"))
 
-        base_score = 0
-
+        base = 0
         if file_ext in HIGH_RISK_EXTENSIONS:
-            base_score = max(base_score, 90)
+            base = max(base, 90)
         if is_double:
-            base_score = max(base_score, 93)
+            base = max(base, 93)
         if is_macro:
-            base_score = max(base_score, 90)
+            base = max(base, 90)
         if is_archive:
-            base_score = max(base_score, 42)
+            base = max(base, 42)
             if archive_suspicious:
-                base_score = max(base_score, 70)
+                base = max(base, 70)
         if suspicious_keywords:
-            base_score = min(100, base_score + 12)
+            base = min(100, base + 12)
         if size_anomaly and file_ext not in SAFE_SMALL_EXTS:
-            base_score = min(100, base_score + 7)
+            base = min(100, base + 7)
         if qr_risk:
-            base_score = max(base_score, 60)
-
-        if base_score == 0:
+            base = max(base, 60)
+        if base == 0:
             if file_ext in {"pdf", "docx", "doc", "txt", "jpg", "jpeg", "png"}:
-                base_score = 8
+                base = 8
             elif file_ext in SAFE_SMALL_EXTS:
-                base_score = 3
+                base = 3
             else:
-                base_score = 12
+                base = 12
+        scores.append(clamp_score(base))
 
-        lower_name = filename.lower()
-        if any(keyword in lower_name for keyword in SUSPICIOUS_FILENAME_KEYWORDS):
-            base_score = min(100, base_score + 8)
-
-        per_att_scores.append(clamp_score(base_score))
-
-    avg = sum(per_att_scores) / len(per_att_scores)
-    mx = max(per_att_scores)
+    avg = sum(scores) / len(scores)
+    mx = max(scores)
     return clamp_score((avg * 0.55) + (mx * 0.45))
 
 
 # -------------------------------------------------------------------
-# LINGUISTIC / SOCIAL / AUTHORITY
+# NLP / LINGUISTIC / SOCIAL
 # -------------------------------------------------------------------
 
 
 def compute_linguistic_score(email_text: str) -> Tuple[int, Set[str]]:
     raw_score, matched = compute_nlp_score(email_text)
-    scaled = min(float(raw_score), 1000.0) / 1000.0
-    value = clamp_score(scaled * float(LINGUISTIC_MAX))
-    return value, matched or set()
+    # nlp_rules may return values on a 0..1000+ scale; normalize conservatively.
+    scaled = min(float(raw_score) / 1000.0, 1.0)
+    return clamp_score(scaled * float(LINGUISTIC_MAX)), set(matched or set())
 
 
 def compute_authority_score(email_text: str) -> Tuple[int, Dict[str, int]]:
@@ -709,21 +730,6 @@ def compute_authority_score(email_text: str) -> Tuple[int, Dict[str, int]]:
 
     if (
         re.search(
-            r"\b(ceo|cfo|executive|chairman|president)\b", text, flags=re.IGNORECASE
-        )
-        and re.search(
-            r"\b(reply|respond|call|text|message)\b", text, flags=re.IGNORECASE
-        )
-        and re.search(
-            r"\b(urgent|asap|immediately|within 24 hours|within 48 hours)\b",
-            text,
-            flags=re.IGNORECASE,
-        )
-    ):
-        score = max(score, 78)
-
-    if (
-        re.search(
             r"\b(payroll|salary|vendor|supplier|invoice|payment)\b",
             text,
             flags=re.IGNORECASE,
@@ -744,9 +750,13 @@ def compute_authority_score(email_text: str) -> Tuple[int, Dict[str, int]]:
 def compute_social_score(
     email_text: str,
     matched_phrases: Optional[Set[str]] = None,
+    links: Optional[Sequence[str]] = None,
 ) -> int:
+    text = email_text or ""
+    lower = text.lower()
+
     if matched_phrases is None:
-        _, matched_phrases = compute_nlp_score(email_text)
+        _, matched_phrases = compute_nlp_score(text)
 
     matched = matched_phrases or set()
     urgency_phrases = set(ALL_CATEGORIES.get("keyword_urgency", []))
@@ -777,137 +787,108 @@ def compute_social_score(
         r"\bpresident\b",
         r"\bexecutive\b",
     ]
-
-    text_lower = email_text.lower()
     regex_hits = sum(
-        1
-        for pattern in social_patterns
-        if re.search(pattern, text_lower, flags=re.IGNORECASE)
+        1 for pat in social_patterns if re.search(pat, lower, flags=re.IGNORECASE)
     )
 
     score = (urgency_hits * 20) + (high_hits * 12) + (regex_hits * 7)
 
-    pii_requests = detect_pii_requests(email_text)
+    pii_requests = detect_pii_requests(text)
     if pii_requests:
         score += len(pii_requests) * 22
 
-    authority_score, _authority_detail = compute_authority_score(email_text)
+    authority_score, _ = compute_authority_score(text)
     if authority_score:
-        score = max(score, authority_score + 5)
+        score = max(score, min(100, authority_score + 5))
 
     if re.search(
-        r"\b(valued customer|dear customer|user)\b", text_lower, flags=re.IGNORECASE
+        r"\b(valued customer|dear customer|user)\b", lower, flags=re.IGNORECASE
     ):
         score += 6
-
-    if re.search(r"\b48\s*hours?\b", text_lower, flags=re.IGNORECASE):
+    if re.search(r"\b48\s*hours?\b", lower, flags=re.IGNORECASE):
         score += 10
-
     if re.search(
-        r"\b(action required|urgent|final notice)\b", text_lower, flags=re.IGNORECASE
+        r"\b(action required|urgent|final notice)\b", lower, flags=re.IGNORECASE
     ):
         score += 10
-
     if re.search(
         r"\b(confidential|private|discreet|do not call|no call)\b",
-        text_lower,
+        lower,
         flags=re.IGNORECASE,
     ):
         score += 8
-
     if re.search(
-        r"\b(ceo|cfo|chairman|president|director|founder)\b",
-        text_lower,
-        flags=re.IGNORECASE,
+        r"\b(ceo|cfo|chairman|president|director|founder)\b", lower, flags=re.IGNORECASE
     ) and re.search(
         r"\b(wire|transfer|payment|invoice|bank details|gift card|remit)\b",
-        text_lower,
+        lower,
         flags=re.IGNORECASE,
     ):
         score += 20
 
-    qr_score = _qr_signal_score(email_text)
-    if qr_score >= 60:
-        score = max(score, qr_score)
+    # QR-specific lure phrases get their own signal path.
+    if any(phrase in lower for phrase in QR_PHRASES):
+        score = max(score, 58)
+    if re.search(
+        r"\bqr\s*code\b|\bquishing\b|\bscan\s+(?:the\s+)?code\b|\bscan\s+qr\b",
+        lower,
+        flags=re.IGNORECASE,
+    ):
+        score = max(score, 72)
+    if links:
+        for link in links:
+            link_l = str(link).lower()
+            if "qr" in link_l or "scan" in link_l or "barcode" in link_l:
+                score = max(score, 60)
 
     return clamp_score(score)
 
 
 # -------------------------------------------------------------------
-# DOMAIN / AUTH / FUSION
+# DOMAIN CONSISTENCY / TECHNICAL FUSION
 # -------------------------------------------------------------------
 
 
-def _compute_domain_penalty(
+def _count_brand_hits_in_domain(domain: str) -> int:
+    if not domain:
+        return 0
+    d = _normalize_domain(domain)
+    from app.utils import KNOWN_BRANDS, BRAND_DICTIONARY  # local import to avoid cycles
+
+    count = 0
+    for brand in KNOWN_BRANDS.keys():
+        if brand in d:
+            count += 1
+    for brand in BRAND_DICTIONARY:
+        if brand in d:
+            count += 1
+    return count
+
+
+def _first_global_ip_from_received(
+    ips_found: List[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    for entry in reversed(ips_found or []):
+        if entry.get("is_global"):
+            return entry
+    return (ips_found or [None])[-1] if ips_found else None
+
+
+def _compute_domain_effect(
     domain_mismatches: List[Dict[str, Any]],
 ) -> Tuple[int, Set[str]]:
-    reasons = _extract_reason_items(domain_mismatches)
-    penalty = 0
-
-    for reason in reasons:
-        penalty += _safe_int(DOMAIN_REASON_WEIGHTS.get(reason, 10), 10)
-
-    if "brand_mismatch" in reasons:
-        penalty += 10
-    if "homograph" in reasons or "digit_substitution" in reasons:
-        penalty += 12
-    if "punycode_detected" in reasons or "mixed_scripts" in reasons:
-        penalty += 10
-    if "brand_mismatch" in reasons and (
-        "homograph" in reasons
-        or "digit_substitution" in reasons
-        or "punycode_detected" in reasons
-    ):
-        penalty = max(penalty, 38)
-
-    return min(penalty, MAX_SCORE), reasons
+    penalty, reasons = _compute_domain_penalty(domain_mismatches)
+    return penalty, reasons
 
 
-def _auth_from_headers(
-    from_header: Optional[str],
-    reply_to_header: Optional[str],
-    auth_results_header: Optional[str],
-    received_headers: Optional[List[str]],
-) -> Dict[str, Any]:
-    payload = {
-        "is_spoofed": False,
-        "score": 0,
-        "fail_count": 0,
-        "details": {},
-    }
-
-    if not any([from_header, reply_to_header, auth_results_header, received_headers]):
-        return payload
-
-    try:
-        result = check_header_spoof(
-            from_header,
-            reply_to_header,
-            auth_results_header,
-            received_headers,
-        )
-    except Exception:
-        return payload
-
-    if not isinstance(result, dict):
-        return payload
-
-    payload["is_spoofed"] = bool(result.get("is_spoofed", False))
-
-    auth_score = result.get("auth_score", {})
-    if isinstance(auth_score, dict):
-        payload["score"] = _safe_int(auth_score.get("score", 0), 0)
-        payload["fail_count"] = _safe_int(auth_score.get("fail_count", 0), 0)
-        payload["details"] = auth_score
-    else:
-        payload["score"] = _safe_int(result.get("score", 0), 0)
-        payload["fail_count"] = _safe_int(result.get("fail_count", 0), 0)
-
-    for key in ("spf", "dkim", "dmarc", "from_replyto_mismatch", "origin_private_ip"):
-        if key in result:
-            payload["details"][key] = result[key]
-
-    return payload
+def _technical_pressure_from_flags(tech_flags: Dict[str, int]) -> float:
+    pressure = 0.0
+    pressure += min(0.10, 0.03 * tech_flags.get("blacklist_count", 0))
+    pressure += min(0.08, 0.02 * tech_flags.get("homograph_count", 0))
+    pressure += min(0.05, 0.02 * tech_flags.get("ip_count", 0))
+    pressure += min(0.04, 0.02 * tech_flags.get("short_count", 0))
+    pressure += min(0.04, 0.02 * tech_flags.get("qr_count", 0))
+    return pressure
 
 
 def _adaptive_fusion_weights(
@@ -939,29 +920,24 @@ def _adaptive_fusion_weights(
         tech_flags.get("qr_count", 0) > 0,
     ]
     layer_depth = sum(1 for bit in evidence_bits if bit) / float(len(evidence_bits))
-
     agreement = 1.0 - abs(rule_norm - ai_norm)
+    tech_pressure = _technical_pressure_from_flags(tech_flags)
 
-    tech_pressure = 0.0
-    tech_pressure += min(0.08, 0.02 * tech_flags.get("blacklist_count", 0))
-    tech_pressure += min(0.06, 0.02 * tech_flags.get("homograph_count", 0))
-    tech_pressure += min(0.04, 0.01 * tech_flags.get("ip_count", 0))
-    tech_pressure += min(0.03, 0.01 * tech_flags.get("short_count", 0))
-    tech_pressure += min(0.03, 0.01 * tech_flags.get("qr_count", 0))
-
-    rule_weight = 0.22 + (0.46 * rule_norm) + (0.18 * layer_depth) + (0.14 * agreement)
+    rule_weight = (
+        0.22
+        + (0.46 * rule_norm)
+        + (0.18 * layer_depth)
+        + (0.14 * agreement)
+        + tech_pressure
+    )
     ai_weight = 0.16 + (0.58 * ai_conf_norm) + (0.16 * agreement) + (0.10 * ai_norm)
-
-    rule_weight += tech_pressure
 
     if auth.get("fail_count", 0) >= 2:
         rule_weight += 0.12
     if auth.get("fail_count", 0) >= 3:
         rule_weight += 0.08
-
     if domain_reason_set:
-        rule_weight += 0.08
-
+        rule_weight += 0.06
     if max_link_score >= 95 or attachment_score >= 80 or authority_score >= 80:
         rule_weight += 0.06
 
@@ -972,17 +948,10 @@ def _adaptive_fusion_weights(
     elif ai_confidence < 40:
         ai_weight *= 0.55
 
-    if ai_label := "":
-        pass
-
     if rule_composite >= 80 and ai_score_percent < 40 and ai_confidence < 50:
         rule_weight += 0.08
-
     if ai_score_percent >= 80 and ai_confidence >= 70 and rule_composite < 35:
         ai_weight += 0.18
-
-    if ai_confidence >= 85 and ai_score_percent >= 80 and rule_composite >= 55:
-        ai_weight += 0.10
 
     total = rule_weight + ai_weight
     if total <= 0:
@@ -1001,20 +970,20 @@ def _adaptive_fusion_weights(
             },
         )
 
-    rule_weight_n = rule_weight / total
-    ai_weight_n = ai_weight / total
-
-    details = {
-        "rule_weight": round(rule_weight_n, 4),
-        "ai_weight": round(ai_weight_n, 4),
-        "rule_norm": round(rule_norm, 4),
-        "ai_norm": round(ai_norm, 4),
-        "ai_confidence_norm": round(ai_conf_norm, 4),
-        "agreement": round(agreement, 4),
-        "layer_depth": round(layer_depth, 4),
-        "tech_pressure": round(tech_pressure, 4),
-    }
-    return rule_weight_n, ai_weight_n, details
+    return (
+        rule_weight / total,
+        ai_weight / total,
+        {
+            "rule_weight": round(rule_weight / total, 4),
+            "ai_weight": round(ai_weight / total, 4),
+            "rule_norm": round(rule_norm, 4),
+            "ai_norm": round(ai_norm, 4),
+            "ai_confidence_norm": round(ai_conf_norm, 4),
+            "agreement": round(agreement, 4),
+            "layer_depth": round(layer_depth, 4),
+            "tech_pressure": round(tech_pressure, 4),
+        },
+    )
 
 
 def _build_fusion_boosts(
@@ -1031,15 +1000,15 @@ def _build_fusion_boosts(
     unicode_domain_signal: bool = False,
 ) -> Tuple[int, Dict[str, Any]]:
     rule_weight, ai_weight, weight_details = _adaptive_fusion_weights(
-        rule_composite=rule_composite,
-        ai_score_percent=ai_score_percent,
-        ai_confidence=ai_confidence,
-        auth=auth,
-        domain_reason_set=domain_reason_set,
-        tech_flags=tech_flags,
-        max_link_score=max_link_score,
-        attachment_score=attachment_score,
-        authority_score=authority_score,
+        rule_composite,
+        ai_score_percent,
+        ai_confidence,
+        auth,
+        domain_reason_set,
+        tech_flags,
+        max_link_score,
+        attachment_score,
+        authority_score,
     )
 
     fused_base = (rule_composite * rule_weight) + (ai_score_percent * ai_weight)
@@ -1061,11 +1030,10 @@ def _build_fusion_boosts(
     if auth["fail_count"] >= 3:
         fused = max(fused, 95)
 
-    if domain_reason_set and (
-        "homograph" in domain_reason_set
-        or "brand_mismatch" in domain_reason_set
-        or "punycode_detected" in domain_reason_set
-        or "mixed_scripts" in domain_reason_set
+    if (
+        domain_reason_set
+        and {"homograph", "brand_mismatch", "punycode_detected", "mixed_scripts"}
+        & domain_reason_set
     ):
         fused = max(fused, 78)
 
@@ -1108,7 +1076,7 @@ def _build_fusion_boosts(
     if agreement < 0.25 and ai_confidence < 40:
         fused = max(fused, rule_composite)
 
-    details = {
+    return clamp_score(fused), {
         **weight_details,
         "base_fused": clamp_score(fused_base),
         "agreement": round(agreement, 4),
@@ -1120,8 +1088,6 @@ def _build_fusion_boosts(
         "qr_signal_score": qr_signal_score,
         "unicode_domain_signal": bool(unicode_domain_signal),
     }
-
-    return clamp_score(fused), details
 
 
 # -------------------------------------------------------------------
@@ -1145,26 +1111,21 @@ def compute_composite_score(
     all_links = all_links or []
     normalized_links = [_normalize_link(link) for link in all_links if link]
 
-    domain_check = (
-        check_domain_consistency(sender_email, normalized_links)
-        if sender_email
-        else check_domain_consistency(None, normalized_links)
-    )
-
+    domain_check = check_domain_consistency(sender_email, normalized_links)
     sender_brand = domain_check.get("sender_brand")
     domain_mismatches = domain_check.get("mismatches", []) or []
-    domain_suspicious_links = domain_check.get("suspicious_links", []) or []
+    suspicious_links = domain_check.get("suspicious_links", []) or []
 
-    flagged_links_by_heuristic = {
-        _normalize_link(x) for x in (flag_suspicious_links(normalized_links) or set())
+    flagged_by_heuristic = {
+        _normalize_link(x) for x in (flag_suspicious_links(normalized_links) or [])
     }
-    flagged_from_domain_check = {
+    flagged_from_domain = {
         _normalize_link(entry.get("url"))
-        for entry in domain_suspicious_links
+        for entry in suspicious_links
         if isinstance(entry, dict) and entry.get("url")
     }
     combined_flagged_links = {
-        x for x in flagged_links_by_heuristic | flagged_from_domain_check if x
+        x for x in flagged_by_heuristic | flagged_from_domain if x
     }
 
     technical_link_score, max_link_score, tech_flags = compute_technical_score(
@@ -1173,7 +1134,6 @@ def compute_composite_score(
         sender_brand=sender_brand,
         domain_mismatches=domain_mismatches,
     )
-
     link_component = int(round(technical_link_score * LINKS_MAX / 100.0))
 
     domain_penalty_total, domain_reason_set = _compute_domain_penalty(domain_mismatches)
@@ -1182,9 +1142,19 @@ def compute_composite_score(
     attachment_score = compute_attachment_score(attachments)
     attachment_component = int(round(attachment_score * ATTACH_MAX / 100.0))
 
-    qr_signal_score = _qr_signal_score(
-        email_text, attachments=attachments, links=normalized_links
-    )
+    qr_signal_score = 0
+    try:
+        qr_signal_score = max(
+            qr_signal_score,
+            (
+                58
+                if any(p.lower() in (email_text or "").lower() for p in QR_PHRASES)
+                else 0
+            ),
+        )
+    except Exception:
+        pass
+
     unicode_domain_signal = (
         _looks_like_unicode_domain(email_text)
         or _looks_like_unicode_domain(" ".join(normalized_links))
@@ -1203,13 +1173,13 @@ def compute_composite_score(
     if tech_flags["blacklist_count"] > 0:
         technical_base = max(technical_base, 78)
     if tech_flags["homograph_count"] > 0:
-        technical_base = min(100, technical_base + 22)
+        technical_base = min(100, technical_base + 18)
     if tech_flags["ip_count"] > 0:
-        technical_base = min(100, technical_base + 14 * tech_flags["ip_count"])
+        technical_base = min(100, technical_base + 12 * tech_flags["ip_count"])
     if tech_flags["short_count"] > 0:
-        technical_base = min(100, technical_base + 11 * tech_flags["short_count"])
+        technical_base = min(100, technical_base + 9 * tech_flags["short_count"])
     if tech_flags["qr_count"] > 0:
-        technical_base = min(100, technical_base + 14 * tech_flags["qr_count"])
+        technical_base = min(100, technical_base + 12 * tech_flags["qr_count"])
     if attachment_score >= 80:
         technical_base = max(technical_base, 74)
 
@@ -1219,38 +1189,31 @@ def compute_composite_score(
         auth_results_header,
         received_headers,
     )
-
     if auth["is_spoofed"]:
         technical_base = max(technical_base, min(100, max(60, auth["score"])))
 
     technical = clamp_score(technical_base)
 
     linguistic_raw, matched_phrases = compute_linguistic_score(email_text)
-    social_score = compute_social_score(email_text, matched_phrases)
+    social_score = compute_social_score(
+        email_text, matched_phrases, links=normalized_links
+    )
     authority_score, authority_detail = compute_authority_score(email_text)
     linguistic = clamp_score(linguistic_raw)
 
     if domain_mismatches:
-        social_score = min(100, social_score + 12)
-    if isinstance(domain_check.get("is_consistent"), bool) and not domain_check.get(
-        "is_consistent"
-    ):
         social_score = min(100, social_score + 8)
-
-    if auth["fail_count"] >= 2:
-        social_score = min(100, social_score + 12)
-    elif auth["fail_count"] == 1:
+    if not domain_check.get("is_consistent", True):
         social_score = min(100, social_score + 6)
-
-    if authority_score >= 65:
+    if auth["fail_count"] >= 2:
         social_score = min(100, social_score + 10)
-
-    if qr_signal_score >= 60:
-        social_score = max(social_score, qr_signal_score)
+    elif auth["fail_count"] == 1:
+        social_score = min(100, social_score + 4)
+    if authority_score >= 65:
+        social_score = min(100, social_score + 8)
 
     social = clamp_score(social_score)
     domain_score_percent = clamp_score(domain_penalty_total)
-
     if unicode_domain_signal:
         domain_score_percent = max(domain_score_percent, 72)
 
@@ -1266,9 +1229,7 @@ def compute_composite_score(
         ai_text if isinstance(ai_text, str) and ai_text.strip() else email_text
     )
     ai_pred = compute_ai_prediction(
-        ai_input_text,
-        ai_prediction=ai_prediction,
-        include_debug=include_ai_debug,
+        ai_input_text, ai_prediction=ai_prediction, include_debug=include_ai_debug
     )
     ai_score_percent = clamp_score(float(ai_pred.get("score", 0.0)) * 100.0)
     ai_label = _safe_lower(ai_pred.get("label", "unknown"))
@@ -1288,11 +1249,6 @@ def compute_composite_score(
         unicode_domain_signal=unicode_domain_signal,
     )
 
-    composite_raw = fusion_details.get(
-        "base_fused", clamp_score((rule_composite + ai_score_percent) / 2.0)
-    )
-
-    # Label composite
     if final_composite >= 85:
         risk_label = "Critical"
     elif final_composite >= 65:
@@ -1304,10 +1260,6 @@ def compute_composite_score(
     else:
         risk_label = "Safe"
 
-    # Extra safety bump when strong AI and rules disagree in a dangerous direction.
-    if ai_score_percent >= 80 and rule_composite < 35 and ai_confidence >= 70:
-        risk_label = "High" if final_composite >= 55 else risk_label
-
     score_breakdown = {
         "technical": technical,
         "social": social,
@@ -1315,7 +1267,7 @@ def compute_composite_score(
         "domain": domain_score_percent,
         "rule_composite": rule_composite,
         "ai_score": ai_score_percent,
-        "fusion_raw": composite_raw,
+        "fusion_raw": fusion_details.get("base_fused", final_composite),
         "composite": final_composite,
         "weights": {
             "rule_weight": fusion_details.get("rule_weight", 1.0),
@@ -1341,7 +1293,7 @@ def compute_composite_score(
         "ai_confidence": ai_confidence,
         "ai_prediction": ai_pred,
         "composite": final_composite,
-        "composite_raw": composite_raw,
+        "composite_raw": fusion_details.get("base_fused", final_composite),
         "risk_label": risk_label,
         "matched_phrases": sorted(list(matched_phrases or set())),
         "flagged_links": sorted(list(combined_flagged_links)),
@@ -1369,3 +1321,45 @@ def compute_composite_score(
             "fusion_details": fusion_details,
         },
     }
+
+
+# Backwards-compatible aliases
+def compute_linguistic_score_with_details(email_text: str) -> Dict[str, Any]:
+    score, matched = compute_linguistic_score(email_text)
+    return {"score": score, "matched_phrases": sorted(list(matched))}
+
+
+def compute_nlp_score_details(email_text: str) -> Dict[str, Any]:
+    raw_score, matched = compute_nlp_score(email_text)
+    return {"score": raw_score, "matched_phrases": sorted(list(matched))}
+
+
+__all__ = [
+    "AI_WEIGHT",
+    "ATTACH_MAX",
+    "AUTHORITY_TITLES",
+    "COMPOSITE_WEIGHTS",
+    "DOMAIN_REASON_WEIGHTS",
+    "HEADERS_MAX",
+    "HIGH_RISK_EXTENSIONS",
+    "LINGUISTIC_MAX",
+    "LINKS_MAX",
+    "MAX_SCORE",
+    "MACRO_ENABLED_EXTS",
+    "ARCHIVE_EXTS",
+    "SAFE_SMALL_EXTS",
+    "RULE_WEIGHT",
+    "SUSPICIOUS_FILENAME_KEYWORDS",
+    "TAG_WEIGHTS",
+    "_DATA",
+    "clamp_score",
+    "compute_ai_prediction",
+    "compute_attachment_score",
+    "compute_authority_score",
+    "compute_composite_score",
+    "compute_linguistic_score",
+    "compute_linguistic_score_with_details",
+    "compute_nlp_score_details",
+    "compute_social_score",
+    "compute_technical_score",
+]
