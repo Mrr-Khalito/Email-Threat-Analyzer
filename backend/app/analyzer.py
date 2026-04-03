@@ -4,13 +4,13 @@ import logging
 import re
 import uuid
 from datetime import datetime, timezone
-from email import message_from_string
+from email import message_from_bytes, message_from_string
 from email.message import Message
 from email.policy import default as email_policy
 from email.utils import parsedate_to_datetime
 from html import unescape
 from html.parser import HTMLParser
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from app.nlp_rules import (
     extract_links,
@@ -27,6 +27,7 @@ from app.scoring import (
 from app.utils import (
     check_header_spoof,
     detect_suspicious_domain,
+    extract_email_artifacts_from_raw,
     get_brand_for_domain,
     get_domain,
     get_domain_from_email,
@@ -35,13 +36,11 @@ from app.utils import (
     is_plain_http,
     is_shortener,
     parse_attachments_from_raw,
+    qr_payload_seems_phishy,
+    try_decode_qr_from_image_bytes,
 )
 
 logger = logging.getLogger(__name__)
-
-# ---------------------------------------------------------------------
-# Limits / heuristics
-# ---------------------------------------------------------------------
 
 MAX_MIME_PARTS = 250
 MAX_SUGGESTION_INPUT_LINKS = 50
@@ -80,7 +79,6 @@ SUSPICIOUS_FILENAME_KEYWORDS = {
     "qr",
     "scan",
 }
-
 _QR_HINT_RE = re.compile(
     r"\b(scan\s+the\s+qr|scan\s+qr|qr\s+code|authenticate\s+by\s+scanning|verify\s+by\s+scanning)\b",
     re.IGNORECASE,
@@ -91,17 +89,6 @@ _STYLE_HIDDEN_RE = re.compile(
 )
 _TAG_STRIP_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"\s+")
-_SIGNATURE_MARKERS = (
-    "--",
-    "__",
-    "sent from my iphone",
-    "sent from my android",
-    "best regards",
-    "kind regards",
-    "regards,",
-    "thanks,",
-    "thank you,",
-)
 
 
 def _utc_now_iso() -> str:
@@ -128,7 +115,7 @@ def _coerce_int(value: Any, default: int = 0) -> int:
         return default
 
 
-def _unique_preserve(seq: List[Any]) -> List[Any]:
+def _unique_preserve(seq: Iterable[Any]) -> List[Any]:
     seen: Set[Any] = set()
     out: List[Any] = []
     for item in seq:
@@ -138,9 +125,9 @@ def _unique_preserve(seq: List[Any]) -> List[Any]:
     return out
 
 
-def _unique_str_list(items: List[Any]) -> List[str]:
+def _unique_str_list(items: Iterable[Any]) -> List[str]:
     cleaned = [_safe_str(item) for item in items if _safe_str(item)]
-    return _unique_preserve(cleaned)
+    return [x for x in _unique_preserve(cleaned) if x]
 
 
 def _dedupe_dicts(items: List[Dict[str, Any]], key: str) -> List[Dict[str, Any]]:
@@ -157,8 +144,7 @@ def _dedupe_dicts(items: List[Dict[str, Any]], key: str) -> List[Dict[str, Any]]
 def _strip_html_tags(html: str) -> str:
     text = _TAG_STRIP_RE.sub(" ", html or "")
     text = unescape(text)
-    text = _WS_RE.sub(" ", text)
-    return text.strip()
+    return _WS_RE.sub(" ", text).strip()
 
 
 def _normalize_email_date(date_value: Any) -> Optional[str]:
@@ -179,6 +165,29 @@ def _normalize_email_date(date_value: Any) -> Optional[str]:
         )
     except Exception:
         return raw
+
+
+def _normalize_link(link: str) -> str:
+    try:
+        return re.sub(r"\s+", "", link or "").strip()
+    except Exception:
+        return link or ""
+
+
+def _normalize_flagged_links(flagged: Any) -> List[str]:
+    urls: List[str] = []
+    if not flagged:
+        return urls
+    if isinstance(flagged, dict):
+        flagged = [flagged]
+    for item in flagged:
+        if isinstance(item, str):
+            urls.append(item)
+        elif isinstance(item, dict):
+            url = item.get("url") or item.get("link") or item.get("domain")
+            if url:
+                urls.append(str(url))
+    return _unique_str_list(urls)
 
 
 class _VisibleTextExtractor(HTMLParser):
@@ -215,13 +224,16 @@ class _VisibleTextExtractor(HTMLParser):
 
     def extract(self, html: str) -> Tuple[str, List[str]]:
         self.feed(html or "")
-        visible = _WS_RE.sub(" ", " ".join(self.visible_chunks)).strip()
-        hidden = [h for h in self.hidden_chunks if h]
-        return visible, hidden
+        return (
+            _WS_RE.sub(" ", " ".join(self.visible_chunks)).strip(),
+            [h for h in self.hidden_chunks if h],
+        )
 
 
-def _parse_message(email_text: str) -> Message:
-    return message_from_string(email_text or "", policy=email_policy)
+def _parse_message(email_text: Any) -> Message:
+    if isinstance(email_text, bytes):
+        return message_from_bytes(email_text, policy=email_policy)
+    return message_from_string(str(email_text or ""), policy=email_policy)
 
 
 def _safe_get_content(part: Message) -> Optional[str]:
@@ -258,10 +270,9 @@ def _extract_visible_and_hidden_html(html: str) -> Tuple[str, List[str]]:
     visible, hidden = extractor.extract(html or "")
 
     regex_hidden: List[str] = []
-    html = html or ""
     for m in re.finditer(
         r"<(?P<tag>[a-z0-9]+)(?P<attrs>[^>]*)>(?P<body>.*?)</(?P=tag)>",
-        html,
+        html or "",
         re.I | re.S,
     ):
         attrs = m.group("attrs") or ""
@@ -271,13 +282,11 @@ def _extract_visible_and_hidden_html(html: str) -> Tuple[str, List[str]]:
             if cleaned:
                 regex_hidden.append(cleaned)
 
-    return visible, _unique_preserve(hidden + regex_hidden)
+    return visible, _unique_preserve([x for x in hidden + regex_hidden if x])
 
 
 def _has_mostly_benign_hidden_html(html: str, hidden_texts: List[str]) -> bool:
-    if not html:
-        return True
-    if not hidden_texts:
+    if not html or not hidden_texts:
         return True
 
     html_l = html.lower()
@@ -309,14 +318,91 @@ def _has_mostly_benign_hidden_html(html: str, hidden_texts: List[str]) -> bool:
     )
     hidden_joined = " ".join(hidden_texts).lower()
     has_suspicious_hidden_content = any(m in hidden_joined for m in suspicious_markers)
-
     return has_layout_markers and not has_suspicious_hidden_content
 
 
-def extract_email_headers(email_text: str) -> Dict[str, Any]:
-    """
-    Parse standard headers using the email package first, with regex fallback.
-    """
+def _attachment_file_ext(att: Dict[str, Any]) -> str:
+    ext = _safe_str(att.get("file_ext") or "").lower().lstrip(".")
+    if ext:
+        return ext
+    filename = _safe_str(att.get("filename") or "")
+    if "." in filename:
+        return filename.rsplit(".", 1)[-1].lower()
+    return "unknown"
+
+
+def _normalize_attachment_record(att: Dict[str, Any]) -> Dict[str, Any]:
+    filename = _safe_str(att.get("filename") or att.get("name") or "")
+    content_type = _safe_str(att.get("content_type") or "application/octet-stream")
+    content_disposition = (
+        _safe_str(att.get("content_disposition") or "attachment") or "attachment"
+    )
+    size_bytes = att.get("size_bytes", att.get("size", None))
+    payload = att.get("payload_bytes")
+    qr_payloads = att.get("qr_payloads") or []
+
+    if (
+        not qr_payloads
+        and isinstance(payload, (bytes, bytearray))
+        and content_type.startswith("image/")
+    ):
+        try:
+            qr_payloads = try_decode_qr_from_image_bytes(bytes(payload)) or []
+        except Exception:
+            qr_payloads = []
+
+    filename_l = filename.lower()
+    normalized = re.sub(r"[^a-z0-9._-]", "", filename_l)
+    exts = [e for e in normalized.split(".") if e]
+    file_ext = exts[-1] if exts else _attachment_file_ext(att)
+
+    is_archive = file_ext in ARCHIVE_EXTS
+    is_macro = file_ext in MACRO_ENABLED_EXTS
+    is_double = len(exts) >= 2 and file_ext in HIGH_RISK_EXTENSIONS
+    double_inner = exts[-2] if is_double and len(exts) >= 2 else None
+
+    suspicious_keywords = [
+        kw for kw in SUSPICIOUS_FILENAME_KEYWORDS if kw in filename_l
+    ]
+    archive_suspicious = bool(is_archive and suspicious_keywords)
+
+    size_int = size_bytes if isinstance(size_bytes, int) else _coerce_int(size_bytes, 0)
+    size_anomaly = bool(
+        size_int and (size_int < SMALL_FILE_BYTES or size_int > LARGE_FILE_BYTES)
+    )
+
+    qr_payloads = _unique_str_list(qr_payloads)
+    qr_phishing_risk = bool(
+        att.get("qr_phishing_risk")
+        or any(qr_payload_seems_phishy(p) for p in qr_payloads)
+        or ("qr" in filename_l or "scan" in filename_l or "code" in filename_l)
+    )
+
+    return {
+        "filename": filename or None,
+        "content_type": content_type,
+        "normalized": normalized,
+        "extensions": exts,
+        "file_ext": file_ext,
+        "is_double_extension": is_double,
+        "double_inner": double_inner,
+        "is_archive": is_archive,
+        "is_macro_enabled": is_macro,
+        "suspicious_keywords": suspicious_keywords,
+        "archive_suspicious_keyword": archive_suspicious,
+        "size_bytes": size_int if size_int else None,
+        "size_label": att.get("size_label"),
+        "size_anomaly": size_anomaly,
+        "content_disposition": content_disposition,
+        "sha256": att.get("sha256"),
+        "md5": att.get("md5"),
+        "qr_payloads": qr_payloads,
+        "qr_detected": bool(att.get("qr_detected") or qr_payloads),
+        "qr_phishing_risk": qr_phishing_risk,
+    }
+
+
+def extract_email_headers(email_text: Any) -> Dict[str, Any]:
     out: Dict[str, Any] = {
         "from": None,
         "replyTo": None,
@@ -360,20 +446,21 @@ def extract_email_headers(email_text: str) -> Dict[str, Any]:
         "message_id": re.compile(r"^Message-ID:\s*(.+)$", re.IGNORECASE | re.MULTILINE),
         "date": re.compile(r"^Date:\s*(.+)$", re.IGNORECASE | re.MULTILINE),
     }
-
     for key in ("from", "replyTo", "subject", "message_id", "date"):
-        matches = patterns[key].findall(email_text)
+        matches = patterns[key].findall(str(email_text))
         if matches:
             out[key] = matches[0].strip()
 
-    auth_matches = patterns["auth_results"].findall(email_text)
+    auth_matches = patterns["auth_results"].findall(str(email_text))
     if auth_matches:
         out["auth_results"] = " ; ".join(
             m.strip() for m in auth_matches if m and m.strip()
         )
 
     out["received"] = [
-        r.strip() for r in patterns["received"].findall(email_text) if r and r.strip()
+        r.strip()
+        for r in patterns["received"].findall(str(email_text))
+        if r and r.strip()
     ]
     return out
 
@@ -390,7 +477,6 @@ def extract_body_content(msg: Message) -> Dict[str, Any]:
                     break
                 if part.is_multipart():
                     continue
-
                 if _safe_lower(part.get_content_disposition()) == "attachment":
                     continue
 
@@ -398,7 +484,6 @@ def extract_body_content(msg: Message) -> Dict[str, Any]:
                 payload = _safe_get_content(part)
                 if not isinstance(payload, str):
                     continue
-
                 payload = payload.strip()
                 if not payload:
                     continue
@@ -430,31 +515,93 @@ def extract_body_content(msg: Message) -> Dict[str, Any]:
 
     plain_text = "\n".join(p for p in plain_parts if p).strip()
     html_visible_text = "\n".join(_strip_html_tags(h) for h in html_parts if h).strip()
-    hidden_html_texts = _unique_preserve([x for x in hidden_html_texts if x])
-
     return {
         "plain_text": plain_text,
         "html_visible_text": html_visible_text,
         "html_parts": html_parts,
-        "hidden_html_texts": hidden_html_texts,
+        "hidden_html_texts": _unique_preserve([x for x in hidden_html_texts if x]),
+    }
+
+
+def extract_attachments_from_text(email_text: Any) -> Optional[List[Dict[str, Any]]]:
+    if not email_text:
+        return None
+
+    try:
+        raw_attachments = parse_attachments_from_raw(email_text) or []
+    except Exception:
+        logger.debug("Attachment parsing failed", exc_info=True)
+        raw_attachments = []
+
+    attachments = [
+        _normalize_attachment_record(att)
+        for att in raw_attachments
+        if isinstance(att, dict)
+    ]
+    attachments = _dedupe_dicts(
+        attachments,
+        "sha256" if attachments and attachments[0].get("sha256") else "filename",
+    )
+    return attachments or None
+
+
+def _attachment_qr_summary(attachments: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    qr_attachments: List[Dict[str, Any]] = []
+    phishy: List[Dict[str, Any]] = []
+    decoded_payloads: List[str] = []
+
+    for att in attachments or []:
+        qr_payloads = _unique_str_list(att.get("qr_payloads") or [])
+        qr_detected = bool(att.get("qr_detected") or qr_payloads)
+        qr_phishing_risk = bool(att.get("qr_phishing_risk"))
+
+        if qr_detected:
+            item = {
+                "filename": att.get("filename"),
+                "content_type": att.get("content_type"),
+                "qr_payloads": qr_payloads,
+                "qr_phishing_risk": qr_phishing_risk,
+            }
+            qr_attachments.append(item)
+            decoded_payloads.extend(qr_payloads)
+            if qr_phishing_risk:
+                phishy.append(item)
+
+    hints: List[str] = []
+    if qr_attachments:
+        hints.append("qr_attachment_detected")
+    if phishy:
+        hints.append("qr_phishing_detected")
+    return {
+        "qr_attachment_count": len(qr_attachments),
+        "qr_phishing_attachment_count": len(phishy),
+        "decoded_payloads": _unique_str_list(decoded_payloads),
+        "qr_attachments": qr_attachments,
+        "phishy_attachments": phishy,
+        "risk_score": 80 if phishy else (35 if qr_attachments else 0),
+        "hints": hints,
     }
 
 
 def analyze_email_content(
-    msg: Message, body: Dict[str, Any], raw_email: str
+    msg: Message, body: Dict[str, Any], raw_email: Any
 ) -> Dict[str, Any]:
     plain_text = body.get("plain_text") or ""
     html_visible_text = body.get("html_visible_text") or ""
     hidden_html_texts = body.get("hidden_html_texts") or []
+    html_parts = body.get("html_parts") or []
 
     body_joined = "\n".join(
         [plain_text, html_visible_text, "\n".join(hidden_html_texts)]
     ).strip()
-    qr_mentions = bool(_QR_HINT_RE.search(body_joined or raw_email or ""))
+    raw_text = (
+        raw_email.decode("utf-8", errors="replace")
+        if isinstance(raw_email, bytes)
+        else str(raw_email or "")
+    )
+    qr_mentions = bool(_QR_HINT_RE.search(body_joined or raw_text))
 
     inline_images: List[Dict[str, Any]] = []
-    image_hints: List[str] = []
-
     try:
         if msg.is_multipart():
             for idx, part in enumerate(msg.walk(), start=1):
@@ -462,11 +609,9 @@ def analyze_email_content(
                     break
                 if part.is_multipart():
                     continue
-
                 ctype = _safe_lower(part.get_content_type())
                 filename = (part.get_filename() or "").strip()
                 disposition = _safe_lower(part.get_content_disposition())
-
                 if ctype.startswith("image/"):
                     inline_images.append(
                         {
@@ -475,26 +620,34 @@ def analyze_email_content(
                             "disposition": disposition,
                         }
                     )
-                    if any(x in filename.lower() for x in ("qr", "code", "scan")):
-                        image_hints.append("qr_named_image_attachment")
     except Exception:
         logger.debug("Image heuristic scan failed", exc_info=True)
 
-    hidden_contains_qr = any(_QR_HINT_RE.search(t or "") for t in hidden_html_texts)
-    html_mentions_qr = bool(_QR_HINT_RE.search(html_visible_text or ""))
-    plain_mentions_qr = bool(_QR_HINT_RE.search(plain_text or ""))
+    attachments = extract_attachments_from_text(raw_email) or []
+    qr_summary = _attachment_qr_summary(attachments)
 
-    # Hidden HTML should not be treated as suspicious on its own.
+    plain_mentions_qr = bool(_QR_HINT_RE.search(plain_text or ""))
+    html_mentions_qr = bool(_QR_HINT_RE.search(html_visible_text or ""))
+    hidden_mentions_qr = any(_QR_HINT_RE.search(t or "") for t in hidden_html_texts)
+
     hidden_signal = False
     if hidden_html_texts:
         hidden_signal = not _has_mostly_benign_hidden_html(
-            html="\n".join(body.get("html_parts") or []), hidden_texts=hidden_html_texts
+            "\n".join(html_parts), hidden_html_texts
         )
 
     quishing_risk = bool(
-        (qr_mentions and inline_images)
-        or (hidden_contains_qr and inline_images)
-        or any(h == "qr_named_image_attachment" for h in image_hints)
+        qr_mentions
+        or qr_summary["qr_phishing_attachment_count"] > 0
+        or (
+            qr_summary["qr_attachment_count"] > 0
+            and (plain_mentions_qr or html_mentions_qr or hidden_mentions_qr)
+        )
+        or any(
+            "qr" in _safe_lower(img.get("filename"))
+            for img in inline_images
+            if img.get("filename")
+        )
     )
 
     return {
@@ -503,89 +656,46 @@ def analyze_email_content(
         "hidden_html_detected": hidden_signal,
         "plain_mentions_qr": plain_mentions_qr,
         "html_mentions_qr": html_mentions_qr,
-        "hidden_mentions_qr": hidden_contains_qr,
+        "hidden_mentions_qr": hidden_mentions_qr,
         "inline_image_count": len(inline_images),
-        "quishing_risk": quishing_risk,
-        "quishing_hints": _unique_preserve(image_hints),
-    }
-
-
-def extract_attachments_from_text(email_text: str) -> Optional[List[Dict[str, Any]]]:
-    if not email_text:
-        return None
-
-    attachments: List[Dict[str, Any]] = []
-    try:
-        raw_attachments = parse_attachments_from_raw(email_text) or []
-        for att in raw_attachments:
-            filename = str(att.get("filename") or "")
-            content_type = str(att.get("content_type") or "application/octet-stream")
-            size_bytes = att.get("size")
-
-            size_label = None
-            if isinstance(size_bytes, int):
-                if size_bytes >= 1024 * 1024:
-                    size_label = f"{round(size_bytes / (1024 * 1024), 2)} MB"
-                elif size_bytes >= 1024:
-                    size_label = f"{round(size_bytes / 1024, 2)} KB"
-                else:
-                    size_label = f"{size_bytes} bytes"
-
-            normalized = re.sub(r"[^a-z0-9._-]", "", (filename or "").lower())
-            exts = [e for e in normalized.split(".") if e]
-            file_ext = exts[-1] if exts else "unknown"
-
-            is_archive = file_ext in ARCHIVE_EXTS
-            is_macro = file_ext in MACRO_ENABLED_EXTS
-            is_double = len(exts) >= 2 and file_ext in HIGH_RISK_EXTENSIONS
-            double_inner = exts[-2] if is_double and len(exts) >= 2 else None
-
-            filename_lower = filename.lower()
-            suspicious_keywords = [
-                kw for kw in SUSPICIOUS_FILENAME_KEYWORDS if kw in filename_lower
+        "attachment_image_count": len(
+            [
+                a
+                for a in attachments
+                if _safe_lower(a.get("content_type")).startswith("image/")
             ]
-            archive_suspicious = bool(is_archive and suspicious_keywords)
-
-            size_anomaly = bool(
-                isinstance(size_bytes, int)
-                and (size_bytes < SMALL_FILE_BYTES or size_bytes > LARGE_FILE_BYTES)
-            )
-
-            attachments.append(
-                {
-                    "filename": filename,
-                    "content_type": content_type,
-                    "normalized": normalized,
-                    "extensions": exts,
-                    "file_ext": file_ext,
-                    "is_double_extension": is_double,
-                    "double_inner": double_inner,
-                    "is_archive": is_archive,
-                    "is_macro_enabled": is_macro,
-                    "suspicious_keywords": suspicious_keywords,
-                    "archive_suspicious_keyword": archive_suspicious,
-                    "size_bytes": size_bytes,
-                    "size_label": size_label,
-                    "size_anomaly": size_anomaly,
-                    "content_disposition": att.get("content_disposition")
-                    or "attachment",
-                    "sha256": att.get("sha256"),
-                    "md5": att.get("md5"),
-                }
-            )
-    except Exception:
-        logger.debug("Attachment parsing failed", exc_info=True)
-        attachments = []
-
-    attachments = _dedupe_dicts(attachments, "filename")
-    return attachments or None
+        ),
+        "qr_attachment_count": qr_summary["qr_attachment_count"],
+        "qr_phishing_attachment_count": qr_summary["qr_phishing_attachment_count"],
+        "quishing_risk": quishing_risk,
+        "quishing_hints": _unique_str_list(
+            [
+                *qr_summary["hints"],
+                *(
+                    ["qr_mention_with_attachment"]
+                    if qr_summary["qr_attachment_count"] and qr_mentions
+                    else []
+                ),
+                *(
+                    ["qr_named_image_attachment"]
+                    if any(
+                        "qr" in _safe_lower(img.get("filename"))
+                        for img in inline_images
+                        if img.get("filename")
+                    )
+                    else []
+                ),
+            ]
+        ),
+        "qr_summary": qr_summary,
+        "attachments": attachments,
+    }
 
 
 def enrich_links(
     links: List[str], sender_brand: Optional[str] = None
 ) -> List[Dict[str, Any]]:
     enriched: List[Dict[str, Any]] = []
-
     for url in (links or [])[:MAX_SUGGESTION_INPUT_LINKS]:
         domain = get_domain(url)
         tags: List[str] = []
@@ -633,13 +743,11 @@ def enrich_links(
                 "reasons": _unique_preserve(reasons),
             }
         )
-
     return enriched
 
 
 def compute_link_risks(
-    enriched_links: List[Dict[str, Any]],
-    domain_check: Optional[Dict[str, Any]] = None,
+    enriched_links: List[Dict[str, Any]], domain_check: Optional[Dict[str, Any]] = None
 ) -> List[Dict[str, Any]]:
     domain_check = domain_check or {}
     mismatches = domain_check.get("mismatches", []) or []
@@ -695,11 +803,13 @@ def generate_recommendations(
     domain_check: Optional[Dict[str, Any]] = None,
     header_spoof: Optional[Dict[str, Any]] = None,
     content_analysis: Optional[Dict[str, Any]] = None,
+    attachments: Optional[List[Dict[str, Any]]] = None,
     max_recommendations: int = MAX_RECOMMENDATIONS_DEFAULT,
 ) -> List[str]:
     domain_check = domain_check or {}
     header_spoof = header_spoof or {}
     content_analysis = content_analysis or {}
+    attachments = attachments or []
 
     recs: List[str] = []
 
@@ -736,12 +846,40 @@ def generate_recommendations(
         out.sort(key=lambda x: (severity_rank.get(x[:1], 3), x))
         return out[:max_recommendations]
 
+    qr_hits = [
+        a for a in attachments if a.get("qr_detected") or a.get("qr_phishing_risk")
+    ]
+    high_risk_attachments = [
+        a
+        for a in attachments
+        if a.get("is_double_extension")
+        or a.get("is_macro_enabled")
+        or a.get("is_archive")
+        or a.get("qr_phishing_risk")
+    ]
+    if qr_hits:
+        add(
+            "warning",
+            "QR-phishing indicators were detected in attachments — do not scan QR codes from this email.",
+        )
+    if high_risk_attachments:
+        add(
+            "warning",
+            "Potentially risky attachments were detected — inspect them in a sandbox before opening.",
+        )
+    if any(a.get("qr_phishing_risk") for a in qr_hits):
+        add(
+            "critical",
+            "At least one QR attachment looks phishing-like and should be treated as malicious.",
+        )
+
     if risk_score == 0:
         no_mismatches = not (domain_check.get("mismatches") or [])
         no_header_flags = not (header_spoof.get("flags") or [])
         no_content_risks = not (
             content_analysis.get("hidden_html_detected")
             or content_analysis.get("quishing_risk")
+            or qr_hits
         )
         no_suspicious_input = not suspicious_links and not suspicious_words
 
@@ -795,38 +933,38 @@ def generate_recommendations(
             "warning",
             "Sender domain and link destinations mismatch — possible impersonation.",
         )
-
         for m in mismatches[:5]:
             reason = _safe_lower(m.get("reason", "mismatch"))
             link = _safe_str(m.get("link"))
-
             if reason == "blacklisted":
-                if link:
-                    add("critical", f"Link {link} is on a known blacklist.")
-                else:
-                    add("critical", "A link is on a known blacklist.")
+                add(
+                    "critical",
+                    (
+                        f"Link {link} is on a known blacklist."
+                        if link
+                        else "A link is on a known blacklist."
+                    ),
+                )
             elif reason in (
                 "brand_mismatch",
                 "link_brand_mismatch",
                 "impersonation",
                 "suspicious_domain",
             ):
-                if link:
-                    add(
-                        "warning",
-                        f"Link {link} appears inconsistent with the sender domain.",
-                    )
-                else:
-                    add(
-                        "warning", "A link appears inconsistent with the sender domain."
-                    )
+                add(
+                    "warning",
+                    (
+                        f"Link {link} appears inconsistent with the sender domain."
+                        if link
+                        else "A link appears inconsistent with the sender domain."
+                    ),
+                )
 
     try:
         auth_score = header_spoof.get("auth_score", {}) if header_spoof else {}
         fail_count = (
             auth_score.get("fail_count", 0) if isinstance(auth_score, dict) else 0
         )
-
         if fail_count >= 2:
             add(
                 "critical",
@@ -869,7 +1007,7 @@ def generate_recommendations(
         add(
             "info", "Quarantine or delete the message and await guidance from security."
         )
-    elif risk_label_norm in {"medium"}:
+    elif risk_label_norm == "medium":
         add(
             "warning",
             "Exercise caution. Verify the sender through a trusted channel before acting.",
@@ -878,14 +1016,9 @@ def generate_recommendations(
     else:
         add("info", "No strong automated threat indicators were detected.")
 
-    ip_seen = False
-    http_seen = False
-    short_seen = False
-    tld_seen = False
-    bad_link_seen = False
-    impersonation_seen = False
-    brand_impostor_seen = False
-
+    ip_seen = http_seen = short_seen = tld_seen = bad_link_seen = impersonation_seen = (
+        brand_impostor_seen
+    ) = False
     for link_obj in (enriched_links or [])[:MAX_SUGGESTION_INPUT_LINKS]:
         url = _safe_str(link_obj.get("url"))
         tags = {_safe_lower(t) for t in (link_obj.get("tags") or [])}
@@ -903,29 +1036,24 @@ def generate_recommendations(
         if is_ip and not ip_seen:
             add("warning", "Some links use raw IP addresses — verify them carefully.")
             ip_seen = True
-
         if is_http and not http_seen:
             add(
                 "warning",
                 "Some links use plain HTTP instead of HTTPS — avoid entering credentials.",
             )
             http_seen = True
-
         if is_short and not short_seen:
             add(
                 "warning",
                 "Shortened URLs were detected — expand them before trusting the destination.",
             )
             short_seen = True
-
         if is_tld and not tld_seen:
             add("warning", "Some links use suspicious top-level domains — be cautious.")
             tld_seen = True
-
         if is_blacklisted and url and not bad_link_seen:
             add("critical", f"Link {url} is on a known blacklist.")
             bad_link_seen = True
-
         if is_homograph and url:
             add(
                 "warning",
@@ -943,7 +1071,6 @@ def generate_recommendations(
     for phrase in suspicious_words or []:
         for token in re.findall(r"[a-zA-Z0-9]+", _safe_str(phrase).lower()):
             matched_tokens.add(token)
-
     if matched_tokens & high_risk_keywords:
         add(
             "warning",
@@ -970,9 +1097,8 @@ def _call_header_spoof(
 
 
 def _extract_sender_domain(headers: Dict[str, Any]) -> Optional[str]:
-    sender = headers.get("from")
     try:
-        return get_domain_from_email(sender)
+        return get_domain_from_email(headers.get("from"))
     except Exception:
         return None
 
@@ -990,7 +1116,6 @@ def _build_message_block(headers: Dict[str, Any]) -> Dict[str, Any]:
 def _build_scores_block(scores: Dict[str, Any]) -> Dict[str, Any]:
     breakdown = scores.get("score_breakdown", {}) if isinstance(scores, dict) else {}
     weights = breakdown.get("weights", {}) if isinstance(breakdown, dict) else {}
-
     overall = _coerce_int(scores.get("composite", scores.get("risk_score", 0)))
     components = {
         "technical": _coerce_int(scores.get("technical", 0)),
@@ -1002,26 +1127,22 @@ def _build_scores_block(scores: Dict[str, Any]) -> Dict[str, Any]:
 
     rule_weight = float(weights.get("rule_weight", weights.get("rules", 0.0)) or 0.0)
     ai_weight = float(weights.get("ai_weight", weights.get("ai", 0.0)) or 0.0)
-
-    clean_weights = {
-        "rules": rule_weight,
-        "ai": ai_weight,
-        "rule_weight": rule_weight,
-        "ai_weight": ai_weight,
-        "agreement": float(weights.get("agreement", 0.0) or 0.0),
-        "layer_depth": float(weights.get("layer_depth", 0.0) or 0.0),
-    }
-
     return {
         "overall": overall,
         "components": components,
-        "weights": clean_weights,
+        "weights": {
+            "rules": rule_weight,
+            "ai": ai_weight,
+            "rule_weight": rule_weight,
+            "ai_weight": ai_weight,
+            "agreement": float(weights.get("agreement", 0.0) or 0.0),
+            "layer_depth": float(weights.get("layer_depth", 0.0) or 0.0),
+        },
     }
 
 
 def _build_header_spoofing_block(
-    header_spoof: Dict[str, Any],
-    headers: Dict[str, Any],
+    header_spoof: Dict[str, Any], headers: Dict[str, Any]
 ) -> Dict[str, Any]:
     sender_domain = (
         header_spoof.get("from_domain") or _extract_sender_domain(headers) or None
@@ -1058,9 +1179,37 @@ def _build_content_signal_block(content_analysis: Dict[str, Any]) -> Dict[str, A
         "inline_image_count": _coerce_int(
             content_analysis.get("inline_image_count", 0)
         ),
+        "attachment_image_count": _coerce_int(
+            content_analysis.get("attachment_image_count", 0)
+        ),
+        "qr_attachment_count": _coerce_int(
+            content_analysis.get("qr_attachment_count", 0)
+        ),
+        "qr_phishing_attachment_count": _coerce_int(
+            content_analysis.get("qr_phishing_attachment_count", 0)
+        ),
         "quishing_hints": _unique_str_list(
             content_analysis.get("quishing_hints", []) or []
         ),
+    }
+
+
+def _build_attachment_block(attachments: List[Dict[str, Any]]) -> Dict[str, Any]:
+    qr_summary = _attachment_qr_summary(attachments)
+    risky = [
+        a
+        for a in attachments
+        if a.get("is_double_extension")
+        or a.get("is_macro_enabled")
+        or a.get("is_archive")
+        or a.get("qr_phishing_risk")
+        or a.get("size_anomaly")
+    ]
+    return {
+        "count": len(attachments),
+        "risky_count": len(risky),
+        "qr_summary": qr_summary,
+        "items": attachments,
     }
 
 
@@ -1089,13 +1238,8 @@ def _build_debug_block(
     }
 
 
-def analyze_email(email_text: str, include_ai_debug: bool = False) -> Dict[str, Any]:
-    """
-    Full pipeline:
-    parse -> extract features -> AI prediction -> fusion scoring -> clean report
-    """
+def analyze_email(email_text: Any, include_ai_debug: bool = False) -> Dict[str, Any]:
     email_text = email_text or ""
-
     analysis_id = str(uuid.uuid4())
     analyzed_at = _utc_now_iso()
 
@@ -1104,26 +1248,31 @@ def analyze_email(email_text: str, include_ai_debug: bool = False) -> Dict[str, 
     body = extract_body_content(msg)
     content_analysis = analyze_email_content(msg, body, email_text)
 
-    ai_text = (
-        "\n".join(
-            filter(
-                None,
-                [
-                    headers.get("subject") or "",
-                    body.get("plain_text") or "",
-                    body.get("html_visible_text") or "",
-                    "\n".join(body.get("hidden_html_texts") or []),
-                ],
-            )
-        ).strip()
-        or email_text
+    ai_text = "\n".join(
+        filter(
+            None,
+            [
+                headers.get("subject") or "",
+                body.get("plain_text") or "",
+                body.get("html_visible_text") or "",
+                "\n".join(body.get("hidden_html_texts") or []),
+            ],
+        )
+    ).strip() or (
+        str(email_text)
+        if not isinstance(email_text, bytes)
+        else email_text.decode("utf-8", errors="replace")
     )
 
     link_sources = "\n".join(
         filter(
             None,
             [
-                email_text,
+                (
+                    str(email_text)
+                    if not isinstance(email_text, bytes)
+                    else email_text.decode("utf-8", errors="replace")
+                ),
                 headers.get("subject") or "",
                 body.get("plain_text") or "",
                 body.get("html_visible_text") or "",
@@ -1132,24 +1281,21 @@ def analyze_email(email_text: str, include_ai_debug: bool = False) -> Dict[str, 
         )
     )
     raw_links = extract_links(link_sources) or []
-    all_links = _unique_preserve(
+    all_links = _unique_str_list(
         [str(link).strip() for link in raw_links if str(link).strip()]
     )
 
     attachments = extract_attachments_from_text(email_text) or []
     sender_email = headers.get("from")
-
-    domain_brand_source = _extract_sender_domain(headers)
-    sender_brand = (
-        get_brand_for_domain(domain_brand_source) if domain_brand_source else None
-    )
+    sender_domain = _extract_sender_domain(headers)
+    sender_brand = get_brand_for_domain(sender_domain) if sender_domain else None
 
     ai_prediction = compute_ai_prediction(
         email_text=ai_text, include_debug=include_ai_debug
     )
 
     scores = compute_composite_score(
-        email_text,
+        ai_text,
         all_links=all_links,
         sender_email=sender_email,
         attachments=attachments,
@@ -1165,15 +1311,16 @@ def analyze_email(email_text: str, include_ai_debug: bool = False) -> Dict[str, 
     composite_score = _coerce_int(scores.get("composite", 0))
     risk_label = str(scores.get("risk_label") or _label_from_score(composite_score))
 
-    flagged_links = set(scores.get("flagged_links", []) or [])
-    suspicious_links = set(flag_suspicious_links(all_links) or set())
-    suspicious_links |= flagged_links
+    # flag_suspicious_links expects text; feed it a stable text form and normalize the result.
+    try:
+        flagged_heuristic = _normalize_flagged_links(
+            flag_suspicious_links(" ".join(all_links), sender_brand=sender_brand)
+        )
+    except Exception:
+        flagged_heuristic = []
 
     domain_check = scores.get("domain_check", {}) or {}
-    enriched = enrich_links(
-        sorted(suspicious_links) if suspicious_links else list(flagged_links),
-        sender_brand=sender_brand,
-    )
+    enriched = enrich_links(flagged_heuristic or all_links, sender_brand=sender_brand)
     link_risks = compute_link_risks(enriched, domain_check)
 
     header_spoof = _call_header_spoof(
@@ -1184,41 +1331,38 @@ def analyze_email(email_text: str, include_ai_debug: bool = False) -> Dict[str, 
     )
 
     suspicious_words = _unique_str_list(scores.get("matched_phrases", []) or [])
-
+    attachment_block = _build_attachment_block(attachments)
     recommendations = generate_recommendations(
         risk_score=composite_score,
         risk_label=risk_label,
         headers=headers,
-        suspicious_links=list(suspicious_links),
+        suspicious_links=flagged_heuristic or _normalize_flagged_links(link_risks),
         suspicious_words=suspicious_words,
         enriched_links=enriched,
         domain_check=domain_check,
         header_spoof=header_spoof,
         content_analysis=content_analysis,
+        attachments=attachments,
         max_recommendations=MAX_RECOMMENDATIONS_DEFAULT,
     )
-
-    message_block = _build_message_block(headers)
-    scores_block = _build_scores_block(scores)
-    spoofing_block = _build_header_spoofing_block(header_spoof, headers)
-    content_block = _build_content_signal_block(content_analysis)
 
     report: Dict[str, Any] = {
         "analysis_id": analysis_id,
         "analyzed_at": analyzed_at,
-        "message": message_block,
+        "message": _build_message_block(headers),
         "verdict": {
             "label": risk_label,
             "score": composite_score,
             "summary": f"Email risk assessed as {risk_label}",
         },
-        "scores": scores_block,
+        "scores": _build_scores_block(scores),
         "signals": {
             "suspicious_links": link_risks,
             "matched_phrases": suspicious_words,
             "suspicious_words": suspicious_words,
-            "header_spoofing": spoofing_block,
-            "content_analysis": content_block,
+            "header_spoofing": _build_header_spoofing_block(header_spoof, headers),
+            "content_analysis": _build_content_signal_block(content_analysis),
+            "attachments": attachment_block,
         },
         "recommendations": recommendations,
     }

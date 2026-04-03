@@ -8,6 +8,7 @@ import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -18,6 +19,7 @@ MAX_SCORE = 100
 RULE_WEIGHT = 0.58
 AI_WEIGHT = 0.42
 
+# High-level breakdown buckets used by the final fusion stage.
 COMPOSITE_WEIGHTS = {
     "technical": 0.34,
     "social": 0.29,
@@ -47,7 +49,8 @@ def _load_json(path: Path) -> Dict[str, Any]:
 
 try:
     _RAW_DATA = _load_json(DATA_PATH)
-    _DATA = _RAW_DATA.get("rules", {}) if isinstance(_RAW_DATA, dict) else {}
+    # Support either {"rules": {...}} or a flat dict.
+    _DATA = _RAW_DATA.get("rules", _RAW_DATA) if isinstance(_RAW_DATA, dict) else {}
     if not isinstance(_DATA, dict):
         _DATA = {}
 except Exception as exc:
@@ -57,7 +60,9 @@ except Exception as exc:
 
 def _set(key: str) -> Set[str]:
     value = _DATA.get(key, [])
-    return {str(v).strip().lower() for v in value} if isinstance(value, list) else set()
+    if isinstance(value, list):
+        return {str(v).strip().lower() for v in value if str(v).strip()}
+    return set()
 
 
 def _dict(key: str) -> Dict[str, Any]:
@@ -102,6 +107,7 @@ from app.nlp_rules import (  # noqa: E402
     compute_nlp_score,
     detect_pii_requests,
     flag_suspicious_links,
+    extract_hidden_html_text,
 )
 
 from app.utils import (  # noqa: E402
@@ -115,6 +121,10 @@ from app.utils import (  # noqa: E402
     is_plain_http,
     is_shortener,
     normalize_url,
+    parse_attachments_from_raw,
+    extract_email_artifacts_from_raw,
+    qr_payload_seems_phishy,
+    try_decode_qr_from_image_bytes,
 )
 
 # -------------------------------------------------------------------
@@ -368,27 +378,73 @@ def compute_ai_prediction(
 # -------------------------------------------------------------------
 
 
+def _compute_domain_penalty(
+    domain_mismatches: List[Dict[str, Any]],
+) -> Tuple[int, Set[str]]:
+    reasons = set()
+    penalty = 0
+    for mm in domain_mismatches or []:
+        reason = _safe_lower(mm.get("reason"))
+        if not reason:
+            continue
+        reasons.add(reason)
+        penalty += _safe_reason_weight(reason, 10)
+
+    if {
+        "homograph",
+        "digit_substitution",
+        "punycode_detected",
+        "mixed_scripts",
+    } & reasons:
+        penalty += 10
+    if (
+        "brand_mismatch" in reasons
+        and {"homograph", "digit_substitution", "punycode_detected"} & reasons
+    ):
+        penalty = max(penalty, 40)
+    return min(penalty, MAX_SCORE), reasons
+
+
+def _count_brand_hits_in_domain(domain: str) -> int:
+    if not domain:
+        return 0
+    d = _normalize_domain(domain)
+    try:
+        from app.utils import KNOWN_BRANDS, BRAND_DICTIONARY
+    except Exception:
+        KNOWN_BRANDS = {}
+        BRAND_DICTIONARY = set()
+
+    count = 0
+    for brand in KNOWN_BRANDS.keys():
+        if brand in d:
+            count += 1
+    for brand in BRAND_DICTIONARY:
+        if brand in d:
+            count += 1
+    return count
+
+
 def compute_technical_score(
     links: Sequence[str],
     flagged_links: Optional[Set[str]] = None,
     sender_brand: Optional[str] = None,
     domain_mismatches: Optional[List[Dict[str, Any]]] = None,
+    qr_signals: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Tuple[int, int, Dict[str, int]]:
     if not links:
-        return (
-            0,
-            0,
-            {
-                "ip_count": 0,
-                "short_count": 0,
-                "homograph_count": 0,
-                "blacklist_count": 0,
-                "qr_count": 0,
-            },
-        )
+        base_flags = {
+            "ip_count": 0,
+            "short_count": 0,
+            "homograph_count": 0,
+            "blacklist_count": 0,
+            "qr_count": 0,
+        }
+        return 0, 0, base_flags
 
     flagged_links = {_normalize_link(x) for x in (flagged_links or set()) if x}
     domain_mismatches = domain_mismatches or []
+    qr_signals = list(qr_signals or [])
 
     evidence_sets: Dict[str, Set[str]] = {
         "blacklist": set(),
@@ -426,7 +482,6 @@ def compute_technical_score(
         reasons = {_safe_lower(r) for r in (det.get("reasons") or [])}
         combined = list(tags | reasons | set(mismatch_map.get(norm_link, [])))
 
-        # Conservative per-link score based on severity of detected signals.
         link_score = 0
         if norm_link in flagged_links:
             link_score += 8
@@ -469,13 +524,11 @@ def compute_technical_score(
         if is_plain_http(norm_link):
             link_score += 8
 
-        # Gentle boosts for obviously obfuscated URLs.
         if len(norm_link) > 140:
             link_score += 5
         if _count_percent_sequences(norm_link) >= 2:
             link_score += 7
 
-        # Aggregate any unhandled suspicious tag as low-severity evidence.
         handled = {
             "blacklist",
             "blacklisted",
@@ -502,7 +555,13 @@ def compute_technical_score(
 
         per_link_scores.append(clamp_score(link_score))
 
-    # Saturating evidence score rather than raw additive inflation.
+    if qr_signals:
+        for item in qr_signals:
+            payload = _safe_lower(item.get("payload") or item.get("decoded") or "")
+            domain = _safe_lower(item.get("domain") or "")
+            if item.get("is_phishy"):
+                evidence_sets["qr"].add(domain or payload)
+
     raw_total = 0.0
     total_weight = 0.0
     for key, weight in _EVIDENCE_WEIGHTS.items():
@@ -521,7 +580,6 @@ def compute_technical_score(
         "qr_count": len(evidence_sets["qr"]),
     }
 
-    # Strong guardrails for severe indicators.
     if flags["blacklist_count"] > 0:
         technical_score = max(technical_score, 88)
     if flags["ip_count"] > 0:
@@ -538,33 +596,6 @@ def compute_technical_score(
         max(per_link_scores) if per_link_scores else 0,
         flags,
     )
-
-
-def _compute_domain_penalty(
-    domain_mismatches: List[Dict[str, Any]],
-) -> Tuple[int, Set[str]]:
-    reasons = set()
-    penalty = 0
-    for mm in domain_mismatches or []:
-        reason = _safe_lower(mm.get("reason"))
-        if not reason:
-            continue
-        reasons.add(reason)
-        penalty += _safe_reason_weight(reason, 10)
-
-    if {
-        "homograph",
-        "digit_substitution",
-        "punycode_detected",
-        "mixed_scripts",
-    } & reasons:
-        penalty += 10
-    if (
-        "brand_mismatch" in reasons
-        and {"homograph", "digit_substitution", "punycode_detected"} & reasons
-    ):
-        penalty = max(penalty, 40)
-    return min(penalty, MAX_SCORE), reasons
 
 
 def _auth_from_headers(
@@ -608,69 +639,157 @@ def _auth_from_headers(
 
 
 # -------------------------------------------------------------------
-# ATTACHMENTS
+# ATTACHMENTS / QR
 # -------------------------------------------------------------------
 
+_ATTACHMENT_RISK_HINTS = {
+    "invoice",
+    "payment",
+    "receipt",
+    "urgent",
+    "verify",
+    "security",
+    "scan",
+    "qr",
+    "barcode",
+    "account",
+    "login",
+    "password",
+    "auth",
+    "mfa",
+    "otp",
+}
 
-def compute_attachment_score(attachments: Optional[List[Any]]) -> int:
-    if not attachments:
-        return 0
 
-    scores: List[int] = []
+def _file_extension(filename: str) -> str:
+    if not filename:
+        return ""
+    name = filename.lower().split("?")[0].split("#")[0]
+    if name.count(".") >= 2:
+        return name.rsplit(".", 1)[-1]
+    return Path(name).suffix.lstrip(".")
+
+
+def analyze_attachment_signals(attachments: Optional[List[Any]]) -> Dict[str, Any]:
+    attachments = attachments or []
+    items: List[Dict[str, Any]] = []
+    qr_hits: List[Dict[str, Any]] = []
+    file_scores: List[int] = []
 
     for att in attachments:
         if isinstance(att, dict):
             filename = str(att.get("filename") or att.get("name") or "")
-            file_ext = str(att.get("file_ext") or "").lstrip(".").lower()
-            is_double = bool(att.get("is_double_extension"))
-            is_archive = bool(att.get("is_archive"))
-            is_macro = bool(att.get("is_macro_enabled"))
-            suspicious_keywords = att.get("suspicious_keywords") or []
-            archive_suspicious = bool(att.get("archive_suspicious_keyword"))
-            size_anomaly = bool(att.get("size_anomaly"))
-            qr_risk = bool(att.get("qr_phishing_risk") or att.get("qr_detected"))
+            content_type = str(att.get("content_type") or "").lower()
+            payload = att.get("payload_bytes") or b""
+            qr_payloads = list(att.get("qr_payloads") or [])
+            qr_detected = bool(att.get("qr_detected") or qr_payloads)
+            qr_phishy = bool(
+                att.get("qr_phishy")
+                or any(qr_payload_seems_phishy(p) for p in qr_payloads)
+            )
+            is_inline = bool(att.get("is_inline"))
+            is_attachment = bool(att.get("is_attachment", True))
+            size = _safe_int(att.get("size", 0), 0)
         else:
             filename = str(att or "")
-            file_ext = Path(filename).suffix.lstrip(".").lower()
-            is_double = False
-            is_archive = file_ext in ARCHIVE_EXTS
-            is_macro = file_ext in MACRO_ENABLED_EXTS
-            suspicious_keywords = [
-                kw for kw in SUSPICIOUS_FILENAME_KEYWORDS if kw in filename.lower()
-            ]
-            archive_suspicious = is_archive and bool(suspicious_keywords)
-            size_anomaly = False
-            qr_risk = any(tok in filename.lower() for tok in ("qr", "scan", "barcode"))
+            content_type = ""
+            payload = b""
+            qr_payloads = []
+            qr_detected = False
+            qr_phishy = False
+            is_inline = False
+            is_attachment = True
+            size = 0
 
-        base = 0
-        if file_ext in HIGH_RISK_EXTENSIONS:
-            base = max(base, 90)
-        if is_double:
-            base = max(base, 93)
-        if is_macro:
-            base = max(base, 90)
-        if is_archive:
-            base = max(base, 42)
-            if archive_suspicious:
-                base = max(base, 70)
-        if suspicious_keywords:
-            base = min(100, base + 12)
-        if size_anomaly and file_ext not in SAFE_SMALL_EXTS:
-            base = min(100, base + 7)
-        if qr_risk:
-            base = max(base, 60)
-        if base == 0:
-            if file_ext in {"pdf", "docx", "doc", "txt", "jpg", "jpeg", "png"}:
-                base = 8
-            elif file_ext in SAFE_SMALL_EXTS:
-                base = 3
+        ext = _file_extension(filename)
+        name_l = filename.lower()
+        keywords = [kw for kw in SUSPICIOUS_FILENAME_KEYWORDS if kw and kw in name_l]
+        double_ext = bool(re.search(r"\.[a-z0-9]{1,5}\.[a-z0-9]{1,5}$", name_l))
+        archive = ext in ARCHIVE_EXTS or content_type in {
+            "application/zip",
+            "application/x-7z-compressed",
+            "application/x-rar-compressed",
+        }
+        macro = ext in MACRO_ENABLED_EXTS
+        risky = ext in HIGH_RISK_EXTENSIONS
+        safe_small = ext in SAFE_SMALL_EXTS
+        hint_hits = [h for h in _ATTACHMENT_RISK_HINTS if h in name_l]
+
+        score = 0
+        if risky:
+            score = max(score, 92)
+        if double_ext:
+            score = max(score, 95)
+        if macro:
+            score = max(score, 90)
+        if archive:
+            score = max(score, 42)
+            if keywords or hint_hits:
+                score = max(score, 70)
+        if keywords:
+            score = min(100, score + 12)
+        if hint_hits:
+            score = min(100, score + 10)
+        if size and size > 15_000_000 and not safe_small:
+            score = min(100, score + 7)
+        if size and size < 2_048 and not safe_small:
+            score = min(100, score + 5)
+        if qr_detected:
+            score = max(score, 60)
+        if qr_phishy:
+            score = max(score, 85)
+
+        if not score:
+            if ext in {"pdf", "docx", "doc", "txt", "jpg", "jpeg", "png"}:
+                score = 8
+            elif safe_small:
+                score = 3
             else:
-                base = 12
-        scores.append(clamp_score(base))
+                score = 12
 
-    avg = sum(scores) / len(scores)
-    mx = max(scores)
-    return clamp_score((avg * 0.55) + (mx * 0.45))
+        item = {
+            "filename": filename,
+            "content_type": content_type,
+            "file_ext": ext,
+            "size": size,
+            "is_attachment": is_attachment,
+            "is_inline": is_inline,
+            "is_archive": archive,
+            "is_macro_enabled": macro,
+            "is_double_extension": double_ext,
+            "suspicious_keywords": keywords,
+            "archive_suspicious_keyword": bool(archive and (keywords or hint_hits)),
+            "size_anomaly": bool(size and size > 15_000_000),
+            "qr_detected": qr_detected,
+            "qr_phishing_risk": qr_phishy,
+            "qr_payloads": qr_payloads,
+            "score": clamp_score(score),
+        }
+        items.append(item)
+        file_scores.append(clamp_score(score))
+        if qr_detected or qr_phishy:
+            qr_hits.append(item)
+
+    avg = sum(file_scores) / len(file_scores) if file_scores else 0
+    mx = max(file_scores) if file_scores else 0
+    attachment_score = clamp_score((avg * 0.55) + (mx * 0.45))
+
+    qr_count = sum(1 for x in items if x.get("qr_detected"))
+    qr_phishy_count = sum(1 for x in items if x.get("qr_phishing_risk"))
+
+    if qr_phishy_count:
+        attachment_score = max(attachment_score, 90)
+    elif qr_count:
+        attachment_score = max(attachment_score, 60)
+
+    return {
+        "score": attachment_score,
+        "items": items,
+        "qr_hits": qr_hits,
+        "qr_count": qr_count,
+        "qr_phishy_count": qr_phishy_count,
+        "has_risky_attachment": any(i["score"] >= 80 for i in items),
+    }
 
 
 # -------------------------------------------------------------------
@@ -680,8 +799,8 @@ def compute_attachment_score(attachments: Optional[List[Any]]) -> int:
 
 def compute_linguistic_score(email_text: str) -> Tuple[int, Set[str]]:
     raw_score, matched = compute_nlp_score(email_text)
-    # nlp_rules may return values on a 0..1000+ scale; normalize conservatively.
-    scaled = min(float(raw_score) / 1000.0, 1.0)
+    # Normalize against a high ceiling because nlp_rules can output large raw scores.
+    scaled = min(float(raw_score) / 10_000.0, 1.0)
     return clamp_score(scaled * float(LINGUISTIC_MAX)), set(matched or set())
 
 
@@ -751,6 +870,7 @@ def compute_social_score(
     email_text: str,
     matched_phrases: Optional[Set[str]] = None,
     links: Optional[Sequence[str]] = None,
+    attachments: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> int:
     text = email_text or ""
     lower = text.lower()
@@ -826,7 +946,6 @@ def compute_social_score(
     ):
         score += 20
 
-    # QR-specific lure phrases get their own signal path.
     if any(phrase in lower for phrase in QR_PHRASES):
         score = max(score, 58)
     if re.search(
@@ -841,37 +960,24 @@ def compute_social_score(
             if "qr" in link_l or "scan" in link_l or "barcode" in link_l:
                 score = max(score, 60)
 
+    if attachments:
+        for att in attachments:
+            if isinstance(att, dict):
+                name = str(att.get("filename") or "").lower()
+                if any(
+                    tok in name
+                    for tok in ("qr", "scan", "verify", "receipt", "invoice", "payment")
+                ):
+                    score = max(score, 60)
+                if att.get("qr_phishing_risk"):
+                    score = max(score, 85)
+
     return clamp_score(score)
 
 
 # -------------------------------------------------------------------
 # DOMAIN CONSISTENCY / TECHNICAL FUSION
 # -------------------------------------------------------------------
-
-
-def _count_brand_hits_in_domain(domain: str) -> int:
-    if not domain:
-        return 0
-    d = _normalize_domain(domain)
-    from app.utils import KNOWN_BRANDS, BRAND_DICTIONARY  # local import to avoid cycles
-
-    count = 0
-    for brand in KNOWN_BRANDS.keys():
-        if brand in d:
-            count += 1
-    for brand in BRAND_DICTIONARY:
-        if brand in d:
-            count += 1
-    return count
-
-
-def _first_global_ip_from_received(
-    ips_found: List[Dict[str, Any]],
-) -> Optional[Dict[str, Any]]:
-    for entry in reversed(ips_found or []):
-        if entry.get("is_global"):
-            return entry
-    return (ips_found or [None])[-1] if ips_found else None
 
 
 def _compute_domain_effect(
@@ -1128,32 +1234,36 @@ def compute_composite_score(
         x for x in flagged_by_heuristic | flagged_from_domain if x
     }
 
+    attachment_analysis = analyze_attachment_signals(attachments)
+    attachment_score = _safe_int(attachment_analysis.get("score", 0), 0)
+    qr_hits = attachment_analysis.get("qr_hits", []) or []
+
+    qr_signal_score = 0
+    if any(phrase.lower() in (email_text or "").lower() for phrase in QR_PHRASES):
+        qr_signal_score = max(qr_signal_score, 58)
+    if qr_hits:
+        qr_signal_score = max(qr_signal_score, 60)
+    if any(item.get("qr_phishing_risk") for item in qr_hits):
+        qr_signal_score = max(qr_signal_score, 90)
+    if re.search(
+        r"\bqr\s*code\b|\bquishing\b|\bscan\s+(?:the\s+)?code\b|\bscan\s+qr\b",
+        (email_text or ""),
+        flags=re.IGNORECASE,
+    ):
+        qr_signal_score = max(qr_signal_score, 72)
+
     technical_link_score, max_link_score, tech_flags = compute_technical_score(
         normalized_links,
         flagged_links=combined_flagged_links,
         sender_brand=sender_brand,
         domain_mismatches=domain_mismatches,
+        qr_signals=qr_hits,
     )
     link_component = int(round(technical_link_score * LINKS_MAX / 100.0))
 
     domain_penalty_total, domain_reason_set = _compute_domain_penalty(domain_mismatches)
     header_component = int(round(min(domain_penalty_total, 100) * HEADERS_MAX / 100.0))
-
-    attachment_score = compute_attachment_score(attachments)
     attachment_component = int(round(attachment_score * ATTACH_MAX / 100.0))
-
-    qr_signal_score = 0
-    try:
-        qr_signal_score = max(
-            qr_signal_score,
-            (
-                58
-                if any(p.lower() in (email_text or "").lower() for p in QR_PHRASES)
-                else 0
-            ),
-        )
-    except Exception:
-        pass
 
     unicode_domain_signal = (
         _looks_like_unicode_domain(email_text)
@@ -1196,7 +1306,10 @@ def compute_composite_score(
 
     linguistic_raw, matched_phrases = compute_linguistic_score(email_text)
     social_score = compute_social_score(
-        email_text, matched_phrases, links=normalized_links
+        email_text,
+        matched_phrases,
+        links=normalized_links,
+        attachments=attachment_analysis.get("items", []),
     )
     authority_score, authority_detail = compute_authority_score(email_text)
     linguistic = clamp_score(linguistic_raw)
@@ -1211,6 +1324,8 @@ def compute_composite_score(
         social_score = min(100, social_score + 4)
     if authority_score >= 65:
         social_score = min(100, social_score + 8)
+    if qr_signal_score >= 72:
+        social_score = min(100, social_score + 10)
 
     social = clamp_score(social_score)
     domain_score_percent = clamp_score(domain_penalty_total)
@@ -1298,6 +1413,7 @@ def compute_composite_score(
         "matched_phrases": sorted(list(matched_phrases or set())),
         "flagged_links": sorted(list(combined_flagged_links)),
         "domain_check": domain_check,
+        "attachment_analysis": attachment_analysis,
         "score_breakdown": score_breakdown,
         "_internal": {
             "link_component": link_component,
@@ -1324,6 +1440,8 @@ def compute_composite_score(
 
 
 # Backwards-compatible aliases
+
+
 def compute_linguistic_score_with_details(email_text: str) -> Dict[str, Any]:
     score, matched = compute_linguistic_score(email_text)
     return {"score": score, "matched_phrases": sorted(list(matched))}
@@ -1352,6 +1470,7 @@ __all__ = [
     "SUSPICIOUS_FILENAME_KEYWORDS",
     "TAG_WEIGHTS",
     "_DATA",
+    "analyze_attachment_signals",
     "clamp_score",
     "compute_ai_prediction",
     "compute_attachment_score",
@@ -1363,3 +1482,8 @@ __all__ = [
     "compute_social_score",
     "compute_technical_score",
 ]
+
+
+def compute_attachment_score(attachments: Optional[List[Any]]) -> int:
+
+    return _safe_int(analyze_attachment_signals(attachments).get("score", 0), 0)
