@@ -1452,6 +1452,11 @@ def compute_nlp_score_details(email_text: str) -> Dict[str, Any]:
     return {"score": raw_score, "matched_phrases": sorted(list(matched))}
 
 
+def compute_attachment_score(attachments: Optional[List[Any]]) -> int:
+
+    return _safe_int(analyze_attachment_signals(attachments).get("score", 0), 0)
+
+
 __all__ = [
     "AI_WEIGHT",
     "ATTACH_MAX",
@@ -1482,8 +1487,3 @@ __all__ = [
     "compute_social_score",
     "compute_technical_score",
 ]
-
-
-def compute_attachment_score(attachments: Optional[List[Any]]) -> int:
-
-    return _safe_int(analyze_attachment_signals(attachments).get("score", 0), 0)
