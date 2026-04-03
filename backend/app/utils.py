@@ -1490,22 +1490,24 @@ def extract_email_artifacts_from_raw(raw_email: bytes) -> Dict[str, Any]:
     html_comments: List[str] = []
 
     def _consume_html(text: str) -> None:
-        nonlocal inline_image_count, remote_image_count
         html_parts.append(text)
         links.extend(extract_links_from_html(text))
         visibility = analyze_html_visibility(text)
         html_visible_parts.append(visibility["visible_text"])
         hidden_parts.extend(visibility["hidden_text"])
         html_hidden_reasons.extend(visibility["hidden_reasons"])
-        inline_image_count += int(visibility.get("inline_image_count") or 0)
-        remote_image_count += int(visibility.get("remote_image_count") or 0)
+        inline_image_count_local = int(visibility.get("inline_image_count") or 0)
+        remote_image_count_local = int(visibility.get("remote_image_count") or 0)
+        nonlocal inline_image_count, remote_image_count
+        inline_image_count += inline_image_count_local
+        remote_image_count += remote_image_count_local
         html_comments.extend(visibility.get("comments") or [])
 
     if msg.is_multipart():
         for part in msg.walk():
             if part.get_content_disposition() == "attachment":
                 continue
-            ctype = (part.get_content_type() or "").lower()
+            ctype = part.get_content_type()
             text = _decode_part(part)
             if not text:
                 continue
@@ -1515,16 +1517,13 @@ def extract_email_artifacts_from_raw(raw_email: bytes) -> Dict[str, Any]:
             elif ctype == "text/html":
                 _consume_html(text)
     else:
-        ctype = (msg.get_content_type() or "").lower()
+        ctype = msg.get_content_type()
         text = _decode_part(msg)
         if ctype == "text/plain":
             plain_parts.append(text)
             links.extend(extract_links_from_text(text))
         elif ctype == "text/html":
             _consume_html(text)
-
-    attachments = parse_attachments_from_raw(raw_email)
-    qr_risk = detect_qr_attachment_risk(attachments)
 
     suspicious_hidden_detected = bool(html_hidden_reasons)
 
@@ -1545,255 +1544,43 @@ def extract_email_artifacts_from_raw(raw_email: bytes) -> Dict[str, Any]:
             "\n".join([p for p in html_visible_parts if p]).strip()
         ),
         "plain_text_length": len("\n".join(plain_parts).strip()),
-        "attachments": attachments,
-        "attachment_count": len(attachments),
-        "qr_attachment_risk": qr_risk,
-        "qr_payloads": unique_list(
-            [p for a in attachments for p in (a.get("qr_payloads") or [])]
-        ),
-        "qr_phishy_payloads": unique_list(
-            [p for a in attachments for p in (a.get("qr_phishy_payloads") or [])]
-        ),
-        "attachment_image_count": sum(
-            1 for a in attachments if a.get("mime_kind") == "image"
-        ),
     }
 
 
 # ---------------------------------------------------------------------
 # QR / attachment parsing
 # ---------------------------------------------------------------------
-_ATTACHMENT_IMAGE_EXTS = {"png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff"}
-_ATTACHMENT_TEXT_EXTS = {"txt", "csv", "md", "log", "json", "xml", "eml", "html", "htm"}
-_ATTACHMENT_DOC_EXTS = {"pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "rtf"}
-_ATTACHMENT_ARCHIVE_EXTS = {"zip", "rar", "7z", "gz", "tar"}
-
-
-def _safe_decode_bytes(payload: bytes, charset: Optional[str] = None) -> str:
-    if not payload:
-        return ""
-    for enc in [charset, "utf-8", "utf-16", "latin-1"]:
-        if not enc:
-            continue
-        try:
-            return payload.decode(enc, errors="replace")
-        except Exception:
-            continue
-    return payload.decode("utf-8", errors="replace")
-
-
-def _payload_extension(filename: Optional[str]) -> Optional[str]:
-    if not filename or "." not in filename:
-        return None
-    return filename.rsplit(".", 1)[-1].strip().lower() or None
-
-
-def _sniff_attachment_kind(
-    payload: bytes, filename: Optional[str], content_type: str
-) -> str:
-    ctype = (content_type or "").lower().strip()
-    ext = _payload_extension(filename)
-
-    if ctype.startswith("image/") or ext in _ATTACHMENT_IMAGE_EXTS:
-        return "image"
-    if ctype.startswith("text/") or ext in _ATTACHMENT_TEXT_EXTS:
-        return "text"
-    if ctype == "message/rfc822" or ext == "eml":
-        return "email"
-    if ctype == "application/pdf" or ext == "pdf" or payload.startswith(b"%PDF"):
-        return "pdf"
-    if ctype.startswith("application/"):
-        if ext in _ATTACHMENT_DOC_EXTS:
-            return "document"
-        if ext in _ATTACHMENT_ARCHIVE_EXTS:
-            return "archive"
-
-    if payload.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image"
-    if payload.startswith(b"\xff\xd8\xff"):
-        return "image"
-    if payload.startswith((b"GIF87a", b"GIF89a")):
-        return "image"
-    if payload.startswith(b"RIFF") and len(payload) >= 12 and payload[8:12] == b"WEBP":
-        return "image"
-    if payload.startswith((b"II*\x00", b"MM\x00*")):
-        return "image"
-
-    return "binary"
-
-
-def _attachment_is_image_like(
-    payload: bytes, filename: Optional[str], content_type: str
-) -> bool:
-    kind = _sniff_attachment_kind(payload, filename, content_type)
-    return kind == "image"
-
-
-def analyze_qr_payload(payload: str) -> Dict[str, Any]:
-
-    payload = (payload or "").strip()
-    result: Dict[str, Any] = {
-        "payload": payload,
-        "normalized_payload": payload,
-        "is_url": False,
-        "domain": None,
-        "brand": None,
-        "features": None,
-        "reasons": [],
-        "tags": [],
-        "is_phishy": False,
-    }
-    if not payload:
-        return result
-
-    reasons: List[str] = []
-    tags: List[str] = []
-    lower = payload.lower()
-
-    url_like = bool(re.match(r"(?i)^(?:https?://|www\.)", payload))
-    if url_like:
-        result["is_url"] = True
-        normalized = normalize_url(payload)
-        result["normalized_payload"] = normalized
-        domain = get_domain(normalized)
-        result["domain"] = domain or None
-        if domain:
-            result["brand"] = get_brand_for_domain(domain)
-            result["features"] = analyze_url_features(normalized, result["brand"])
-            det = detect_suspicious_domain(normalized, sender_brand=result["brand"])
-            if det.get("is_suspicious"):
-                reasons.extend(det.get("reasons") or [])
-                tags.extend(det.get("tags") or [])
-        if is_plain_http(payload):
-            reasons.append("plain_http")
-            tags.append("http")
-        if is_shortener(payload):
-            reasons.append("shortener")
-            tags.append("short")
-        if is_ip_url(payload):
-            reasons.append("ip_address")
-            tags.append("ip")
-        if has_invalid_percent_encoding(payload):
-            reasons.append("obfuscated_url")
-            tags.append("obfuscated")
-
-    high_risk_terms = (
-        "login",
-        "sign in",
-        "signin",
-        "verify",
-        "verification",
-        "account",
-        "password",
-        "passcode",
-        "otp",
-        "2fa",
-        "mfa",
-        "billing",
-        "payment",
-        "invoice",
-        "receipt",
-        "refund",
-        "security",
-        "urgent",
-        "suspended",
-        "reset",
-        "unlock",
-    )
-    for term in high_risk_terms:
-        if term in lower:
-            reasons.append(f"qr_term:{term}")
-            tags.append(
-                "credential_prompt"
-                if term
-                in {
-                    "login",
-                    "verify",
-                    "verification",
-                    "password",
-                    "otp",
-                    "2fa",
-                    "mfa",
-                    "reset",
-                    "unlock",
-                }
-                else "payment_prompt"
-            )
-
-    if payload.startswith(("mailto:", "tel:")):
-        reasons.append("action_link")
-        tags.append("action_link")
-
-    if not result["is_url"] and ("." in payload and "/" in payload):
-        reasons.append("url_like_text")
-        tags.append("url_like")
-
-    result["reasons"] = unique_list(reasons)
-    result["tags"] = unique_list(tags)
-    result["is_phishy"] = bool(result["reasons"])
-    return result
-
-
 def try_decode_qr_from_image_bytes(image_bytes: bytes) -> List[str]:
     if not image_bytes:
         return []
 
-    results: List[str] = []
-
-    # OpenCV path, including a few simple rotations for images saved sideways.
     try:
         import numpy as np
         import cv2  # type: ignore
-        from PIL import Image  # type: ignore
-        import io
 
         arr = np.frombuffer(image_bytes, dtype=np.uint8)
         img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-        detector = cv2.QRCodeDetector()
-
-        def _decode_with_cv(image_obj) -> List[str]:
-            decoded: List[str] = []
-            try:
-                data, _, _ = detector.detectAndDecode(image_obj)
-                if data:
-                    decoded.append(data)
-            except Exception:
-                pass
-            try:
-                ok, decoded_info, _, _ = detector.detectAndDecodeMulti(image_obj)
-                if ok and decoded_info:
-                    decoded.extend([d for d in decoded_info if d])
-            except Exception:
-                pass
-            return unique_list(decoded)
-
         if img is not None:
-            results.extend(_decode_with_cv(img))
-
-        if not results:
-            pil_img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-            for angle in (0, 90, 180, 270):
-                candidate = (
-                    pil_img if angle == 0 else pil_img.rotate(angle, expand=True)
-                )
-                arr2 = np.array(candidate)
-                decoded = _decode_with_cv(arr2)
-                if decoded:
-                    results.extend(decoded)
-                    break
+            detector = cv2.QRCodeDetector()
+            data, _, _ = detector.detectAndDecode(img)
+            if data:
+                return [data]
+            try:
+                ok, decoded_info, _, _ = detector.detectAndDecodeMulti(img)
+                if ok and decoded_info:
+                    return [d for d in decoded_info if d]
+            except Exception:
+                pass
     except Exception:
         pass
 
-    if results:
-        return unique_list(results)
-
-    # pyzbar fallback
     try:
         from PIL import Image
         from pyzbar.pyzbar import decode as zbar_decode  # type: ignore
         import io
 
         img = Image.open(io.BytesIO(image_bytes))
+        results = []
         for item in zbar_decode(img):
             try:
                 data = item.data.decode("utf-8", errors="replace")
@@ -1807,32 +1594,18 @@ def try_decode_qr_from_image_bytes(image_bytes: bytes) -> List[str]:
 
 
 def qr_payload_seems_phishy(payload: str) -> bool:
-    return analyze_qr_payload(payload).get("is_phishy", False)
-
-
-def _extract_attachment_payload(part) -> bytes:
-    try:
-        payload = part.get_payload(decode=True)
-        if isinstance(payload, bytes):
-            return payload
-        if payload is None:
-            return b""
-        if isinstance(payload, str):
-            charset = part.get_content_charset() or "utf-8"
-            return payload.encode(charset, errors="replace")
-    except Exception:
-        pass
-
-    try:
-        raw_payload = part.get_payload()
-        if isinstance(raw_payload, bytes):
-            return raw_payload
-        if isinstance(raw_payload, str):
-            charset = part.get_content_charset() or "utf-8"
-            return raw_payload.encode(charset, errors="replace")
-    except Exception:
-        pass
-    return b""
+    if not payload:
+        return False
+    s = payload.lower().strip()
+    return bool(
+        s.startswith("http://")
+        or s.startswith("https://")
+        or "login" in s
+        or "verify" in s
+        or "account" in s
+        or "password" in s
+        or "otp" in s
+    )
 
 
 def parse_attachments_from_raw(raw_email: bytes) -> List[Dict[str, Any]]:
@@ -1854,43 +1627,46 @@ def parse_attachments_from_raw(raw_email: bytes) -> List[Dict[str, Any]]:
     try:
         parts = msg.walk() if msg.is_multipart() else [msg]
         for part in parts:
-            if part.is_multipart():
-                continue
-
             cdisp = (part.get_content_disposition() or "").lower()
             filename = part.get_filename()
-            content_type = (
-                part.get_content_type() or "application/octet-stream"
-            ).lower()
+            content_type = part.get_content_type()
             is_inline = cdisp == "inline"
             is_attachment = cdisp == "attachment"
-
-            payload = _extract_attachment_payload(part)
-            if not payload:
-                # keep empty named parts out of the list
-                if not filename and not is_attachment:
-                    continue
 
             if not is_attachment and not filename:
                 continue
 
+            try:
+                payload = part.get_payload(decode=True) or b""
+            except Exception:
+                try:
+                    raw_payload = part.get_payload()
+                    payload = (
+                        raw_payload.encode("utf-8", errors="replace")
+                        if isinstance(raw_payload, str)
+                        else b""
+                    )
+                except Exception:
+                    payload = b""
+
             size = len(payload)
             sha = hashlib.sha256(payload).hexdigest()
             md5 = hashlib.md5(payload).hexdigest()
-            ext = _payload_extension(filename)
-            mime_kind = _sniff_attachment_kind(payload, filename, content_type)
+            ext = (
+                (filename or "").rsplit(".", 1)[-1].lower()
+                if filename and "." in filename
+                else None
+            )
             qr_payloads: List[str] = []
-            qr_analysis: List[Dict[str, Any]] = []
 
-            if _attachment_is_image_like(payload, filename, content_type):
+            if content_type.startswith("image/") or ext in {
+                "png",
+                "jpg",
+                "jpeg",
+                "webp",
+                "bmp",
+            }:
                 qr_payloads = try_decode_qr_from_image_bytes(payload)
-                qr_analysis = [analyze_qr_payload(p) for p in qr_payloads]
-
-            text_preview = ""
-            if mime_kind in {"text", "email"} and payload:
-                text_preview = _safe_decode_bytes(payload, part.get_content_charset())[
-                    :4000
-                ]
 
             attachments.append(
                 {
@@ -1902,61 +1678,15 @@ def parse_attachments_from_raw(raw_email: bytes) -> List[Dict[str, Any]]:
                     "size": size,
                     "sha256": sha,
                     "md5": md5,
-                    "extension": ext,
-                    "mime_kind": mime_kind,
                     "payload_bytes": payload,
-                    "text_preview": text_preview,
                     "qr_payloads": qr_payloads,
-                    "qr_analysis": qr_analysis,
                     "qr_detected": bool(qr_payloads),
-                    "qr_phishy_payloads": [
-                        item["payload"] for item in qr_analysis if item.get("is_phishy")
-                    ],
-                    "qr_phishy": any(item.get("is_phishy") for item in qr_analysis),
+                    "qr_phishy": any(qr_payload_seems_phishy(p) for p in qr_payloads),
                 }
             )
     except Exception as exc:
         logger.debug("parse_attachments_from_raw error: %s", exc)
     return attachments
-
-
-def detect_qr_attachment_risk(attachments: List[Dict[str, Any]]) -> Dict[str, Any]:
-    qr_hits = [a for a in attachments or [] if a.get("qr_detected")]
-    phishy = [a for a in qr_hits if a.get("qr_phishy")]
-    all_payloads = unique_list(
-        [p for a in qr_hits for p in (a.get("qr_payloads") or [])]
-    )
-    all_phishy_payloads = unique_list(
-        [p for a in phishy for p in (a.get("qr_phishy_payloads") or [])]
-    )
-    return {
-        "qr_detected_count": len(qr_hits),
-        "qr_phishy_count": len(phishy),
-        "payloads": all_payloads,
-        "phishy_payloads": all_phishy_payloads,
-        "attachments": qr_hits,
-        "is_risky": bool(phishy),
-    }
-
-
-def summarize_email_artifacts(raw_email: bytes) -> Dict[str, Any]:
-    artifacts = extract_email_artifacts_from_raw(raw_email)
-    attachments = artifacts.get("attachments") or parse_attachments_from_raw(raw_email)
-    qr = detect_qr_attachment_risk(attachments)
-    return {
-        **artifacts,
-        "attachments": attachments,
-        "qr_risk": qr,
-        "attachment_summary": {
-            "count": len(attachments),
-            "image_count": sum(1 for a in attachments if a.get("mime_kind") == "image"),
-            "text_count": sum(1 for a in attachments if a.get("mime_kind") == "text"),
-            "email_count": sum(1 for a in attachments if a.get("mime_kind") == "email"),
-            "pdf_count": sum(1 for a in attachments if a.get("mime_kind") == "pdf"),
-            "qr_count": qr["qr_detected_count"],
-            "phishy_qr_count": qr["qr_phishy_count"],
-        },
-    }
 
 
 # ---------------------------------------------------------------------

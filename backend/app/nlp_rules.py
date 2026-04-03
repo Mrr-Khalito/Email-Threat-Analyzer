@@ -5,9 +5,8 @@ import logging
 import math
 import re
 import unicodedata
-from dataclasses import dataclass
-from pathlib import Path
 from difflib import SequenceMatcher
+from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 from urllib.parse import urlsplit
 
@@ -18,8 +17,24 @@ logger = logging.getLogger(__name__)
 BASE_DIR = Path(__file__).resolve().parent.parent / "data"
 DOMAIN_BLACKLIST_FILE = BASE_DIR / "domains.json"
 
+# ---------------------------------------------------------------------
+# Conservative, production-oriented NLP rules
+# ---------------------------------------------------------------------
+#
+# Design goals:
+# - Treat benign HTML structure as normal unless it contains actual hidden
+#   coercive or credential-harvesting content.
+# - Prefer contextual scoring over binary flags.
+# - Keep outputs stable and backward-compatible for downstream scoring.
+# - Preserve external dataset-driven behavior instead of hardcoding large lists.
+#
+# This module intentionally leans on app.utils for low-level parsing and
+# canonicalization, while keeping NLP and social-engineering logic here.
+# ---------------------------------------------------------------------
+
+
 def unique_list(items: Sequence[Any]) -> List[Any]:
-    seen: Set[str] = set()
+    seen: Set[Any] = set()
     out: List[Any] = []
     for item in items or []:
         key = item if isinstance(item, (str, int, float, tuple)) else repr(item)
@@ -42,7 +57,6 @@ def _read_lines_file(path: Path) -> Set[str]:
         with path.open("r", encoding="utf-8") as fh:
             return {line.strip().lower() for line in fh if line.strip()}
     except Exception:
-        logger.debug("Failed to read file: %s", path, exc_info=True)
         return set()
 
 
@@ -55,9 +69,7 @@ def _normalize_domain_name(domain: Optional[str]) -> Optional[str]:
         d = d.rstrip(")")
         if d.startswith("www."):
             d = d[4:]
-        return ".".join(
-            unicodedata.normalize("NFKC", lbl) for lbl in d.split(".") if lbl
-        )
+        return ".".join(unicodedata.normalize("NFKC", lbl) for lbl in d.split("."))
     except Exception:
         return str(domain).strip().lower()
 
@@ -86,6 +98,10 @@ def _strip_html_tags(html_text: str) -> str:
 
 
 def _extract_visible_text_from_html(html_text: str) -> str:
+    """
+    Extracts user-visible text only. Hidden elements are intentionally ignored
+    here; they are handled separately and conservatively elsewhere.
+    """
     if not html_text:
         return ""
     text = re.sub(r"<!--.*?-->", " ", html_text, flags=re.DOTALL)
@@ -127,7 +143,10 @@ def _replace_lookalikes_cached(text: str) -> str:
     if not text:
         return text
     out = _normalize_domain_name(text) or text
-    lookalikes = getattr(u, "LOOKALIKE_MAP", {}) or {}
+    try:
+        lookalikes = getattr(u, "LOOKALIKE_MAP", {}) or {}
+    except Exception:
+        lookalikes = {}
     for src in sorted(lookalikes.keys(), key=lambda k: -len(k)):
         try:
             if src and src in out:
@@ -158,7 +177,9 @@ def _try_decode_punycode(domain: str) -> Optional[str]:
 
 
 def _safe_contains(text: str, phrase: str) -> bool:
-    return bool(text and phrase and phrase in text.lower())
+    if not text or not phrase:
+        return False
+    return phrase in text.lower()
 
 
 def _phrase_occurrences(text: str, phrase: str) -> int:
@@ -248,7 +269,8 @@ def is_domain_whitelisted(domain: Optional[str]) -> bool:
         pass
     if domain in getattr(u, "GLOBAL_SAFE_DOMAINS", set()):
         return True
-    if domain in getattr(u, "TRUSTED_DOMAINS", set()):
+    trusted = getattr(u, "TRUSTED_DOMAINS", set())
+    if domain in trusted:
         return True
     for bd in getattr(u, "KNOWN_BRANDS", {}).values():
         if domain == bd or domain.endswith("." + bd):
@@ -268,12 +290,21 @@ def _build_brand_tokens() -> Set[str]:
         return _BRAND_TOKENS
 
     tokens: Set[str] = set()
-    tokens.update({k.lower() for k in getattr(u, "KNOWN_BRANDS", {}).keys() if k})
-    for dom in getattr(u, "KNOWN_BRANDS", {}).values():
-        root = u.get_domain_parts(dom).get("root")
-        if root:
-            tokens.add(root.split(".")[0].lower())
-    tokens.update({b.lower() for b in getattr(u, "BRAND_DICTIONARY", set()) if b})
+    try:
+        tokens.update({k.lower() for k in getattr(u, "KNOWN_BRANDS", {}).keys() if k})
+    except Exception:
+        pass
+    try:
+        for dom in getattr(u, "KNOWN_BRANDS", {}).values():
+            root = u.get_domain_parts(dom).get("root")
+            if root:
+                tokens.add(root.split(".")[0].lower())
+    except Exception:
+        pass
+    try:
+        tokens.update({b.lower() for b in getattr(u, "BRAND_DICTIONARY", set()) if b})
+    except Exception:
+        pass
     for blk in BLACKLISTED_DOMAINS:
         if blk:
             tokens.add(blk.split(".")[0].lower())
@@ -301,7 +332,11 @@ def _brand_similarity_from_strings(domain: str, brand: str) -> Dict[str, Any]:
     best = 0.0
     best_method = "ratio"
     for c in candidates:
+        if not c:
+            continue
         for b in brand_cands:
+            if not b:
+                continue
             ratio = SequenceMatcher(None, c, b).ratio()
             if ratio > best:
                 best = ratio
@@ -403,7 +438,9 @@ def detect_brand_stuffing(
     for seg in segments:
         seg_l = seg.lower()
         for t in tokens_to_check:
-            if t and (seg_l == t or t in seg_l):
+            if not t:
+                continue
+            if seg_l == t or t in seg_l:
                 count += 1
                 matched_segments.append(seg)
 
@@ -544,7 +581,6 @@ def detect_suspicious_domain(
             result.setdefault("tags", [])
             result.setdefault("brand", get_brand_for_domain_cached(u.get_domain(url)))
             result.setdefault("domain_parts", u.get_domain_parts(u.get_domain(url)))
-            result.setdefault("features", analyze_url_features(url, sender_brand))
             return result
     except Exception:
         pass
@@ -750,7 +786,7 @@ def compute_url_feature_breakdown(
 
 
 # ---------------------------------------------------------------------
-# Hidden HTML
+# HTML / hidden-content helpers
 # ---------------------------------------------------------------------
 def extract_hidden_html_text(html_text: str) -> List[str]:
     try:
@@ -777,6 +813,11 @@ def extract_hidden_html_text(html_text: str) -> List[str]:
 def _hidden_html_risk_score(
     html_text: str, hidden_fragments: Sequence[str]
 ) -> Tuple[int, List[str]]:
+    """
+    Hidden HTML is only penalized when it looks deliberately evasive or coercive.
+    Plain formatting, accessibility text, and inline-image scaffolding should not
+    trigger strong risk.
+    """
     if not html_text and not hidden_fragments:
         return 0, []
 
@@ -798,15 +839,22 @@ def _hidden_html_risk_score(
 
     score = 0
     reasons: List[str] = []
+
+    html_norm = _normalize_text(html_text)
     hidden_joined = _normalize_text(" ".join(hidden_fragments or []))
+
+    # Only count hidden content if it actually carries coercive or credential cues.
     hidden_hits = [p for p in high_risk_phrases if p in hidden_joined]
     if hidden_hits:
         score += 20 + 8 * len(hidden_hits)
         reasons.append("hidden_coercive_text")
+
+    # Penalize scripts/styles/comments only when they also contain high-risk cues.
     if hidden_fragments and hidden_hits:
         score += min(15, 3 * len(hidden_fragments))
         reasons.append("hidden_html_detected")
 
+    # A malicious HTML body with visible coercion but hidden extras gets a bump.
     visible_norm = _extract_visible_text_from_html(html_text)
     visible_urgency = any(
         k in _normalize_text(visible_norm)
@@ -885,6 +933,13 @@ for cat, phrases in CATEGORIES.items():
     for p in phrases:
         if p and p not in _PHRASE_TO_CATEGORY:
             _PHRASE_TO_CATEGORY[p] = cat
+        elif p:
+            cur_mult = float(
+                getattr(u, "KEYWORD_MULTIPLIERS", {}).get(_PHRASE_TO_CATEGORY[p], 1.0)
+            )
+            new_mult = float(getattr(u, "KEYWORD_MULTIPLIERS", {}).get(cat, 1.0))
+            if new_mult > cur_mult:
+                _PHRASE_TO_CATEGORY[p] = cat
 
 ALL_PHRASE_WEIGHTS = PHRASE_WEIGHTS
 ALL_CATEGORIES = CATEGORIES
@@ -895,6 +950,8 @@ def get_matched_phrases(text: str) -> Set[str]:
     lowered = _normalize_text(text)
     matched: Set[str] = set()
     for phrase in PHRASES_SORTED:
+        if not phrase:
+            continue
         if re.search(r"\b" + re.escape(phrase) + r"\b", lowered) or phrase in lowered:
             matched.add(phrase)
     return matched
@@ -991,7 +1048,6 @@ def analyze_social_engineering_signals(
     html_text: Optional[str] = None,
     hidden_text: Optional[Sequence[str]] = None,
     links: Optional[Sequence[str]] = None,
-    attachments: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     combined_visible = text or ""
     visible_html = _extract_visible_text_from_html(html_text or "") if html_text else ""
@@ -999,6 +1055,7 @@ def analyze_social_engineering_signals(
         combined_visible += "\n" + visible_html
 
     norm = _normalize_text(combined_visible)
+
     urgency_score, urgency_hits = _score_pattern_hits(norm, URGENT_PATTERNS)
     fear_score, fear_hits = _score_pattern_hits(norm, FEAR_PATTERNS)
     authority_score, authority_hits = _score_pattern_hits(norm, AUTHORITY_PATTERNS)
@@ -1009,18 +1066,10 @@ def analyze_social_engineering_signals(
     pii_hits = detect_pii_requests(combined_visible)
     suspicious_links = len(flag_suspicious_links(list(links or []))) if links else 0
 
+    # Hidden content is a weak signal unless it actually contains coercive cues.
     hidden_score, hidden_reasons = _hidden_html_risk_score(
         html_text or "", hidden_text or []
     )
-
-    attachment_qr_hits = 0
-    attachment_qr_phishy = 0
-    if attachments:
-        for att in attachments:
-            if att.get("qr_detected"):
-                attachment_qr_hits += 1
-            if att.get("qr_phishy"):
-                attachment_qr_phishy += 1
 
     score = (
         urgency_score * 14
@@ -1031,8 +1080,6 @@ def analyze_social_engineering_signals(
         + suspicious_links * 12
         + qr_lure_score * 14
         + hidden_score
-        + attachment_qr_hits * 10
-        + attachment_qr_phishy * 35
     )
 
     if urgency_score and cred_score:
@@ -1041,10 +1088,6 @@ def analyze_social_engineering_signals(
         score += 15
     if hidden_score and (urgency_score or cred_score or fear_score):
         score += 10
-    if attachment_qr_phishy and (
-        "receipt" in norm or "payment" in norm or "account" in norm
-    ):
-        score += 25
 
     return {
         "score": min(score, 1000),
@@ -1056,8 +1099,6 @@ def analyze_social_engineering_signals(
         "coercive_language": bool(urgency_score > 0 or fear_score > 0),
         "impersonation": bool(authority_hits) and bool(cred_hits),
         "qr_lure": qr_lure_score > 0,
-        "attachment_qr_hits": attachment_qr_hits,
-        "attachment_qr_phishy": attachment_qr_phishy,
         "pii_hits": sorted(pii_hits),
         "hidden_html_risk": hidden_score,
         "hidden_html_reasons": hidden_reasons,
@@ -1077,7 +1118,6 @@ def contextual_keyword_score(
     links: Optional[Sequence[str]] = None,
     html_text: Optional[str] = None,
     hidden_text: Optional[Sequence[str]] = None,
-    attachments: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> int:
     if not text and not html_text and not hidden_text:
         return 0
@@ -1170,13 +1210,16 @@ def contextual_keyword_score(
             score += int(bs["score"])
 
     if hidden_text:
-        hidden_score, _ = _hidden_html_risk_score(html_text or "", hidden_text)
+        hidden_score, hidden_reasons = _hidden_html_risk_score(
+            html_text or "", hidden_text
+        )
         if hidden_score:
             score += hidden_score
-
-    if attachments:
-        qr = detect_qr_phishing_from_attachments(attachments)
-        score += int(qr.get("risk_score", 0))
+            if any(
+                r in hidden_reasons
+                for r in ("hidden_coercive_text", "visible_hidden_coercion_combo")
+            ):
+                score += 5
 
     return int(min(max(score, 0), 10000))
 
@@ -1193,9 +1236,7 @@ def compute_nlp_score(
 
 
 def compute_nlp_score_details(
-    text: str,
-    html_text: Optional[str] = None,
-    attachments: Optional[Sequence[Dict[str, Any]]] = None,
+    text: str, html_text: Optional[str] = None
 ) -> Dict[str, Any]:
     links = extract_links(text or "")
     matched = get_matched_phrases(text or "")
@@ -1206,16 +1247,11 @@ def compute_nlp_score_details(
         links,
         html_text=html_text,
         hidden_text=hidden,
-        attachments=attachments,
     )
     flagged = flag_suspicious_links(links)
     pii_hits = detect_pii_requests(text or "")
     social = analyze_social_engineering_signals(
-        text or "",
-        html_text=html_text,
-        hidden_text=hidden,
-        links=links,
-        attachments=attachments,
+        text or "", html_text=html_text, hidden_text=hidden, links=links
     )
 
     brand_stuffing_list = []
@@ -1234,11 +1270,10 @@ def compute_nlp_score_details(
         )
 
     hidden_risk, hidden_reasons = _hidden_html_risk_score(html_text or "", hidden)
-    qr_risk = detect_qr_phishing_from_attachments(attachments or [])
 
     return {
         "score": score,
-        "matched_phrases": sorted(matched),
+        "matched_phrases": matched,
         "links": links,
         "flagged_links": list(flagged),
         "pii_hits": list(pii_hits),
@@ -1249,7 +1284,6 @@ def compute_nlp_score_details(
         "brand_stuffing": brand_stuffing_list,
         "short_link_hints": short_hints,
         "url_features": url_features,
-        "qr_risk": qr_risk,
     }
 
 
@@ -1314,7 +1348,9 @@ def _extract_kv_pairs(text: str) -> Dict[str, str]:
     for m in re.finditer(
         r"\b([A-Za-z][A-Za-z0-9_.-]*)=([^\s;()]+|\"(?:\\.|[^\"])*\")", text
     ):
-        out[m.group(1).lower()] = m.group(2).strip().strip('"')
+        key = m.group(1).lower()
+        val = m.group(2).strip().strip('"')
+        out[key] = val
     return out
 
 
@@ -1388,16 +1424,19 @@ def parse_authentication_results_header(header_value: str) -> Dict[str, Any]:
     except Exception:
         parts = [p.strip() for p in header_value.split(";") if p.strip()]
 
-    if parts and "=" not in parts[0]:
-        out["authserv_id"] = parts[0]
-        parts = parts[1:]
+    if parts:
+        first = parts[0]
+        if "=" not in first:
+            out["authserv_id"] = first
+            parts = parts[1:]
 
     for clause in parts:
         parsed = _parse_auth_clause(clause)
         if not parsed:
             continue
         out["clauses"].append(parsed)
-        out[parsed["mechanism"]].append(parsed)
+        mech = parsed["mechanism"]
+        out[mech].append(parsed)
 
     return out
 
@@ -1421,26 +1460,27 @@ def compute_auth_technical_score(parsed_auth: Dict[str, Any]) -> Dict[str, Any]:
         dkim_primary = _primary_auth_result(parsed_auth.get("dkim", []))
         dmarc_primary = _primary_auth_result(parsed_auth.get("dmarc", []))
 
-        fail_count = 0
+        spf_fail = dkim_fail = dmarc_fail = False
 
         if spf_primary:
             breakdown["spf"] = spf_primary.get("result")
             if spf_primary.get("result") not in ("pass", "neutral"):
-                fail_count += 1
+                spf_fail = True
                 score += 15
 
         if dkim_primary:
             breakdown["dkim"] = dkim_primary.get("result")
             if dkim_primary.get("result") != "pass":
-                fail_count += 1
+                dkim_fail = True
                 score += 10
 
         if dmarc_primary:
             breakdown["dmarc"] = dmarc_primary.get("result")
             if dmarc_primary.get("result") not in ("pass", "none", "quarantine"):
-                fail_count += 1
+                dmarc_fail = True
                 score += 25
 
+        fail_count = sum(1 for x in (spf_fail, dkim_fail, dmarc_fail) if x)
         if fail_count >= 2:
             score = max(score, 90)
         if fail_count == 3:
@@ -1457,11 +1497,32 @@ def parse_received_headers(received_headers: Sequence[str]) -> Dict[str, Any]:
     try:
         return u.parse_received_headers(received_headers)
     except Exception:
-        return {"hops": [], "ips": [], "origin_ip": None, "origin_is_private": None}
+        hops: List[Dict[str, Any]] = []
+        ips_found: List[Dict[str, Any]] = []
+
+        for raw in received_headers or []:
+            hop = {"raw": raw, "from": None, "by": None, "ip": None, "is_private": None}
+            try:
+                m_from = re.search(r"\bfrom\s+([^\s;]+)", raw, flags=re.IGNORECASE)
+                if m_from:
+                    hop["from"] = m_from.group(1)
+                m_by = re.search(r"\bby\s+([^\s;]+)", raw, flags=re.IGNORECASE)
+                if m_by:
+                    hop["by"] = m_by.group(1)
+            except Exception:
+                pass
+            hops.append(hop)
+
+        return {
+            "hops": hops,
+            "ips": ips_found,
+            "origin_ip": None,
+            "origin_is_private": None,
+        }
 
 
 # ---------------------------------------------------------------------
-# Attachments / QR
+# Attachments / QR / raw email artifacts
 # ---------------------------------------------------------------------
 def parse_attachments_from_raw(raw_email: bytes) -> List[Dict[str, Any]]:
     try:
@@ -1474,6 +1535,10 @@ def extract_email_artifacts_from_raw(raw_email: bytes) -> Dict[str, Any]:
     try:
         return u.extract_email_artifacts_from_raw(raw_email)
     except Exception:
+        if raw_email is None:
+            raw_email = b""
+        if isinstance(raw_email, str):
+            raw_email = raw_email.encode("utf-8", errors="replace")
         return {"plain_text": "", "html_text": "", "hidden_text": [], "links": []}
 
 
@@ -1517,7 +1582,7 @@ def detect_qr_phishing_from_attachments(
         payload = att.get("payload_bytes") or b""
 
         is_image = ctype.startswith("image/") or filename.lower().endswith(
-            (".png", ".jpg", ".jpeg", ".webp", ".bmp")
+            (".png", ".jpg", ".jpeg", ".webp")
         )
         qr_hint = any(
             tok in filename.lower() for tok in ("qr", "scan", "verify", "security")
@@ -1761,10 +1826,9 @@ def analyze_email_rules_from_raw(raw_email: bytes) -> Dict[str, Any]:
     links = artifacts.get("links", []) or []
     combined_text = plain_text + "\n" + _extract_visible_text_from_html(html_text)
 
-    nlp = compute_nlp_score_details(
-        combined_text, html_text=html_text, attachments=attachments
-    )
+    nlp = compute_nlp_score_details(combined_text, html_text=html_text)
 
+    # Hidden text is only used for additional risk when it is actually coercive.
     if hidden:
         hidden_score, _ = _hidden_html_risk_score(html_text, hidden)
         if hidden_score:
@@ -1781,6 +1845,9 @@ def analyze_email_rules_from_raw(raw_email: bytes) -> Dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------
 __all__ = [
     "ALL_CATEGORIES",
     "ALL_PHRASE_WEIGHTS",
