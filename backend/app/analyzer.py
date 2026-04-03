@@ -3,10 +3,12 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import io
+import json
 import logging
 import re
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 from email import message_from_bytes, message_from_string
 from email.message import Message
 from email.policy import default as email_policy
@@ -15,6 +17,7 @@ from html import unescape
 from html.parser import HTMLParser
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 from urllib.parse import urlsplit, urlunsplit
+from difflib import SequenceMatcher
 
 from app.nlp_rules import (
     extract_links,
@@ -45,7 +48,7 @@ from app.utils import (
 
 try:
     from PIL import Image, ImageOps
-except Exception: # pragma: no cover - optional dependency
+except Exception:  # pragma: no cover - optional dependency
     Image = None  # type: ignore[assignment]
     ImageOps = None  # type: ignore[assignment]
 
@@ -66,44 +69,64 @@ except Exception:  # pragma: no cover - optional dependency
 
 logger = logging.getLogger(__name__)
 
+BASE_DIR = Path(__file__).resolve().parent.parent / "data"
+ANALYZE_CONFIG_PATH = BASE_DIR / "analyze.json"
+
 MAX_MIME_PARTS = 250
 MAX_SUGGESTION_INPUT_LINKS = 50
 MAX_RECOMMENDATIONS_DEFAULT = 5
+LINK_SUSPICIOUS_SCORE_THRESHOLD = 35
 SMALL_FILE_BYTES = 10 * 1024
 LARGE_FILE_BYTES = 10 * 1024 * 1024
 
-HIGH_RISK_EXTENSIONS = {
-    "exe",
-    "dll",
-    "scr",
-    "bat",
-    "cmd",
-    "vbs",
-    "js",
-    "ps1",
-    "apk",
-    "msi",
-    "reg",
-    "jar",
-}
+
+def _load_analyze_config() -> Dict[str, Any]:
+    if not ANALYZE_CONFIG_PATH.is_file():
+        raise FileNotFoundError(f"Missing analyzer config: {ANALYZE_CONFIG_PATH}")
+
+    with ANALYZE_CONFIG_PATH.open("r", encoding="utf-8") as handle:
+        data = json.load(handle)
+
+    if not isinstance(data, dict):
+        raise ValueError("analyze.json must contain a top-level JSON object")
+
+    required_keys = (
+        "HIGH_RISK_EXTENSIONS",
+        "SUSPICIOUS_FILENAME_KEYWORDS",
+        "PHISHING_LURE_TERMS",
+        "KNOWN_BRAND_ROOTS",
+    )
+    missing = [key for key in required_keys if key not in data]
+    if missing:
+        raise KeyError(f"Missing required analyze.json keys: {', '.join(missing)}")
+
+    return data
+
+
+def _load_str_set(value: Any, *, key_name: str) -> Set[str]:
+    if not isinstance(value, list):
+        raise TypeError(f"{key_name} must be a JSON array")
+    return {str(item).strip().lower() for item in value if str(item).strip()}
+
+
+_ANALYZE_CONFIG = _load_analyze_config()
+
+HIGH_RISK_EXTENSIONS = _load_str_set(
+    _ANALYZE_CONFIG["HIGH_RISK_EXTENSIONS"], key_name="HIGH_RISK_EXTENSIONS"
+)
 MACRO_ENABLED_EXTS = {"docm", "xlsm", "pptm"}
 ARCHIVE_EXTS = {"zip", "rar", "7z", "iso", "tar", "gz", "tgz"}
 BENIGN_IMAGE_EXTS = {"png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "ico"}
-SUSPICIOUS_FILENAME_KEYWORDS = {
-    "password",
-    "invoice",
-    "payment",
-    "urgent",
-    "receipt",
-    "statement",
-    "bank",
-    "verification",
-    "tax",
-    "payroll",
-    "payslip",
-    "qr",
-    "scan",
-}
+SUSPICIOUS_FILENAME_KEYWORDS = _load_str_set(
+    _ANALYZE_CONFIG["SUSPICIOUS_FILENAME_KEYWORDS"],
+    key_name="SUSPICIOUS_FILENAME_KEYWORDS",
+)
+PHISHING_LURE_TERMS = _load_str_set(
+    _ANALYZE_CONFIG["PHISHING_LURE_TERMS"], key_name="PHISHING_LURE_TERMS"
+)
+KNOWN_BRAND_ROOTS = _load_str_set(
+    _ANALYZE_CONFIG["KNOWN_BRAND_ROOTS"], key_name="KNOWN_BRAND_ROOTS"
+)
 
 _QR_HINT_RE = re.compile(
     r"\b(scan\s+the\s+qr|scan\s+qr|qr\s+code|authenticate\s+by\s+scanning|verify\s+by\s+scanning)\b",
@@ -331,6 +354,117 @@ def _normalize_url_list(urls: Iterable[Any]) -> List[str]:
         if normalized:
             cleaned.append(normalized)
     return _unique_str_list(cleaned)
+
+
+def _extract_host_tokens(url: str) -> Tuple[str, List[str], str, str]:
+    """Return (host, host_tokens, path_text, full_text) for URL-style analysis."""
+    raw = _safe_str(url)
+    split = urlsplit(raw)
+    host = (split.hostname or split.netloc or "").lower().strip(".")
+    host_tokens: List[str] = []
+    for label in host.split("."):
+        label = re.sub(r"[^a-z0-9-]", "", label.lower())
+        if not label:
+            continue
+        for token in label.split("-"):
+            token = re.sub(r"[^a-z0-9]", "", token)
+            if token:
+                host_tokens.append(token)
+    path_text = ((split.path or "") + " " + (split.query or "")).lower()
+    full_text = f"{host} {path_text}".strip()
+    return host, host_tokens, path_text, full_text
+
+
+def _detect_phishing_style_url(url: str) -> Tuple[List[str], List[str]]:
+    """Heuristically detect URL patterns that commonly show up in phishing."""
+    raw = _safe_str(url)
+    if not raw:
+        return [], []
+
+    host, host_tokens, path_text, full_text = _extract_host_tokens(raw)
+    tags: List[str] = []
+    reasons: List[str] = []
+
+    def add(tag: str, reason: str) -> None:
+        if tag not in tags:
+            tags.append(tag)
+        if reason not in reasons:
+            reasons.append(reason)
+
+    if any(
+        term in path_text
+        for term in {
+            "login",
+            "signin",
+            "sign-in",
+            "verify",
+            "verification",
+            "auth",
+            "password",
+            "reset",
+            "confirm",
+            "account",
+        }
+    ):
+        add("credential_lure", "credential_path")
+
+    if any(
+        term in full_text for term in {"secure", "verify", "account", "auth"}
+    ) and any(
+        term in path_text
+        for term in {
+            "login",
+            "signin",
+            "verify",
+            "reset",
+            "password",
+            "confirm",
+            "auth",
+        }
+    ):
+        add("credential_lure", "credential_lure_combo")
+
+    for token in host_tokens:
+        if len(token) < 5:
+            continue
+        for brand in KNOWN_BRAND_ROOTS:
+            if token == brand:
+                continue
+            if abs(len(token) - len(brand)) > 2:
+                continue
+            ratio = SequenceMatcher(None, token, brand).ratio()
+            if ratio >= 0.8:
+                add("brand_squat", f"lookalike:{brand}")
+                if any(
+                    term in path_text
+                    for term in {
+                        "login",
+                        "signin",
+                        "verify",
+                        "reset",
+                        "password",
+                        "auth",
+                        "account",
+                        "payment",
+                    }
+                ):
+                    add("brand_impersonation", "lookalike_brand_with_login_flow")
+
+    if any(term in host for term in {"secure", "login", "verify", "account"}) and any(
+        term in path_text
+        for term in {
+            "login",
+            "signin",
+            "verify",
+            "reset",
+            "password",
+            "auth",
+            "account",
+        }
+    ):
+        add("phishing_bait", "security_bait_in_url")
+
+    return tags, reasons
 
 
 def _extract_urls_from_text(text: str) -> List[str]:
@@ -1177,8 +1311,10 @@ def enrich_links(
             tags.append("blacklisted")
             reasons.append("blacklisted")
 
+        # Brand-mismatch checks are only meaningful when we have a sender brand.
+        # Without that context, the domain relationship is often too noisy to be actionable.
         try:
-            det = detect_suspicious_domain(url, sender_brand)
+            det = detect_suspicious_domain(url, sender_brand) if sender_brand else {}
             for t in det.get("tags", []) or []:
                 if t not in tags:
                     tags.append(t)
@@ -1188,8 +1324,18 @@ def enrich_links(
         except Exception:
             det = {}
 
+        phishing_tags, phishing_reasons = _detect_phishing_style_url(url)
+        for t in phishing_tags:
+            if t not in tags:
+                tags.append(t)
+        for r in phishing_reasons:
+            if r not in reasons:
+                reasons.append(r)
+
+        whitelisted = False
         try:
             if domain and is_domain_whitelisted(domain):
+                whitelisted = True
                 tags = [t for t in tags if t != "blacklisted"]
                 reasons.append("whitelisted_domain")
         except Exception:
@@ -1201,6 +1347,7 @@ def enrich_links(
                 "domain": domain,
                 "tags": _unique_preserve(tags),
                 "reasons": _unique_preserve(reasons),
+                "whitelisted": whitelisted,
             }
         )
     return enriched
@@ -1225,6 +1372,7 @@ def compute_link_risks(
         domain = entry.get("domain")
         tags = [_safe_lower(t) for t in (entry.get("tags") or [])]
         reasons = [_safe_lower(r) for r in (entry.get("reasons") or [])]
+        whitelisted = bool(entry.get("whitelisted"))
 
         for extra in mismatch_map.get(str(url), []):
             extra = _safe_lower(extra)
@@ -1239,18 +1387,68 @@ def compute_link_risks(
             seen.add(item)
             total += TAG_WEIGHTS.get(item, 10)
 
+        explicit_high_risk = any(
+            item
+            in {
+                "blacklisted",
+                "blacklist",
+                "homograph",
+                "impersonation",
+                "brand_impostor",
+                "brand_mismatch",
+                "suspicious_domain",
+                "brand_squat",
+                "brand_impersonation",
+                "credential_lure",
+                "phishing_bait",
+            }
+            for item in tags + reasons
+        )
+
+        if whitelisted and total < 60:
+            total = max(0, total - 20)
+
+        risk_score = min(int(round(total)), MAX_SCORE)
+        is_suspicious = bool(
+            explicit_high_risk or risk_score >= LINK_SUSPICIOUS_SCORE_THRESHOLD
+        )
+        verdict = "suspicious" if is_suspicious else "benign"
+
         results.append(
             {
                 "url": url,
                 "domain": domain,
-                "risk_score": min(int(round(total)), MAX_SCORE),
+                "risk_score": risk_score,
                 "tags": tags,
                 "reasons": reasons,
+                "is_suspicious": is_suspicious,
+                "verdict": verdict,
             }
         )
 
-    results.sort(key=lambda x: x["risk_score"], reverse=True)
+    results.sort(key=lambda x: (x["risk_score"], x["is_suspicious"]), reverse=True)
     return results
+
+
+def _build_link_analysis_block(
+    observed_links: List[str],
+    link_risks: List[Dict[str, Any]],
+    decoded_qr_payloads: List[str],
+) -> Dict[str, Any]:
+    suspicious = [x for x in link_risks if x.get("is_suspicious")]
+    suspicious_urls = _unique_str_list([x.get("url") for x in suspicious])
+    benign = [x for x in link_risks if not x.get("is_suspicious")]
+
+    return {
+        "observed_links": _unique_str_list(observed_links),
+        "decoded_qr_payloads": _unique_str_list(decoded_qr_payloads),
+        "all_evaluated_links": link_risks,
+        "suspicious_links": suspicious,
+        "suspicious_urls": suspicious_urls,
+        "benign_links": benign,
+        "suspicious_count": len(suspicious),
+        "observed_count": len(_unique_str_list(observed_links)),
+    }
 
 
 def generate_recommendations(
@@ -1266,12 +1464,14 @@ def generate_recommendations(
     attachments: Optional[List[Dict[str, Any]]] = None,
     max_recommendations: int = MAX_RECOMMENDATIONS_DEFAULT,
 ) -> List[str]:
+
     domain_check = domain_check or {}
     header_spoof = header_spoof or {}
     content_analysis = content_analysis or {}
     attachments = attachments or []
 
-    recs: Dict[str, Tuple[int, str]] = {}
+    recs: Dict[str, Tuple[int, str, int]] = {}
+    insert_order = 0
 
     def fmt(level: str, message: str) -> str:
         level = _safe_lower(level)
@@ -1282,25 +1482,52 @@ def generate_recommendations(
         return f"ℹ Info: {message}"
 
     def add(level: str, message: str, key: Optional[str] = None) -> None:
-        message = _safe_str(message)
+        nonlocal insert_order
+
+        message = _safe_str(message).strip()
         if not message:
             return
+
         k = _safe_lower(key or message)
-        sev_rank = 0 if level == "critical" else 1 if level == "warning" else 2
+        sev_rank = (
+            0
+            if _safe_lower(level) == "critical"
+            else 1 if _safe_lower(level) == "warning" else 2
+        )
+
         existing = recs.get(k)
-        if existing is None or sev_rank < existing[0]:
-            recs[k] = (sev_rank, fmt(level, message))
+        if existing is None:
+            recs[k] = (sev_rank, fmt(level, message), insert_order)
+            insert_order += 1
+            return
+
+        if sev_rank < existing[0]:
+            recs[k] = (sev_rank, fmt(level, message), existing[2])
 
     def header_value(*keys: str) -> str:
+
         for key in keys:
             value = headers.get(key)
             if value:
                 return _safe_str(value)
+
+        lower_map = {_safe_lower(k): v for k, v in headers.items() if k is not None}
+        for key in keys:
+            value = lower_map.get(_safe_lower(key))
+            if value:
+                return _safe_str(value)
+
         return ""
+
+    def plural(n: int, singular: str, plural_form: Optional[str] = None) -> str:
+        return singular if n == 1 else (plural_form or singular + "s")
 
     qr_hits = [
         a for a in attachments if a.get("qr_detected") or a.get("qr_phishing_risk")
     ]
+    qr_payloads = _unique_str_list(
+        p for a in attachments for p in (a.get("qr_payloads") or [])
+    )
     phishy_qr_hits = [a for a in attachments if a.get("qr_phishing_risk")]
 
     risky_attachments = []
@@ -1321,90 +1548,38 @@ def generate_recommendations(
     if phishy_qr_hits:
         add(
             "critical",
-            "A decoded QR payload looks phishing-like; treat the email as malicious.",
+            "A decoded QR payload looks phishing-like. Treat the message as malicious.",
             key="qr_phishy",
         )
     elif qr_hits and content_analysis.get("decoded_qr_payloads"):
         add(
             "warning",
-            "The email contains a QR code that resolves to an external link; verify the destination independently.",
+            "A QR code was decoded and points outside the message. Verify the destination through a trusted channel.",
             key="qr_decoded",
+        )
+    elif qr_payloads:
+        add(
+            "info",
+            "A QR code was decoded successfully. Review the destination carefully before acting.",
+            key="qr_seen",
         )
 
     if risky_attachments:
         add(
             "warning",
-            "Potentially risky attachments were detected — inspect them in a sandbox before opening.",
+            "Potentially risky attachments were detected. Open them only in a sandbox or after independent verification.",
             key="attachment_warning",
         )
 
-    if risk_score == 0:
-        no_mismatches = not (domain_check.get("mismatches") or [])
-        no_header_flags = not (header_spoof.get("flags") or [])
-        no_content_risks = not (
-            content_analysis.get("hidden_html_detected")
-            or content_analysis.get("quishing_risk")
-            or phishy_qr_hits
-        )
-        no_suspicious_input = not suspicious_links and not suspicious_words
-
-        if (
-            no_mismatches
-            and no_header_flags
-            and no_content_risks
-            and no_suspicious_input
-        ):
-            return [
-                fmt(
-                    "info",
-                    "No strong automated threat indicators were detected. Review unexpected requests before taking action.",
-                )
-            ]
-
     sender = header_value("from", "From")
     reply_to = header_value("replyTo", "reply-to", "Reply-To")
+
     if sender and reply_to and sender != reply_to:
         add(
             "warning",
-            "Sender address differs from Reply-To — possible spoofing.",
+            "The sender address differs from Reply-To. Verify the sender through a trusted channel.",
             key="reply_to_mismatch",
         )
-
-    mismatches = domain_check.get("mismatches", []) or []
-    if mismatches:
-        add(
-            "warning",
-            "Sender domain and link destinations mismatch — possible impersonation.",
-            key="domain_mismatch",
-        )
-        for m in mismatches[:5]:
-            reason = _safe_lower(m.get("reason", "mismatch"))
-            link = _safe_str(m.get("link"))
-            if reason == "blacklisted":
-                add(
-                    "critical",
-                    (
-                        f"Link {link} is on a known blacklist."
-                        if link
-                        else "A link is on a known blacklist."
-                    ),
-                    key=f"blacklisted:{link or 'unknown'}",
-                )
-            elif reason in (
-                "brand_mismatch",
-                "link_brand_mismatch",
-                "impersonation",
-                "suspicious_domain",
-            ):
-                add(
-                    "warning",
-                    (
-                        f"Link {link} appears inconsistent with the sender domain."
-                        if link
-                        else "A link appears inconsistent with the sender domain."
-                    ),
-                    key=f"mismatch:{link or 'unknown'}",
-                )
 
     try:
         auth_score = header_spoof.get("auth_score", {}) if header_spoof else {}
@@ -1414,7 +1589,7 @@ def generate_recommendations(
         if fail_count >= 2:
             add(
                 "critical",
-                "Authentication failures detected (SPF/DKIM/DMARC). Treat this message as high risk.",
+                "Authentication failures were detected in the message headers. Treat this email as high risk.",
                 key="auth_failures",
             )
 
@@ -1422,7 +1597,7 @@ def generate_recommendations(
         if "homograph_sender_domain" in flags:
             add(
                 "warning",
-                "Sender domain uses confusable characters — possible impersonation.",
+                "The sender domain uses lookalike characters. Verify the sender independently.",
                 key="homograph_sender_domain",
             )
         if "from_replyto_mismatch" in flags and not (
@@ -1430,59 +1605,32 @@ def generate_recommendations(
         ):
             add(
                 "warning",
-                "From and Reply-To domains differ — verify the sender independently.",
+                "The From and Reply-To fields do not align. Treat the message cautiously.",
                 key="from_replyto_domain_mismatch",
             )
     except Exception:
         pass
 
-    if content_analysis.get("hidden_html_detected"):
+    mismatches = domain_check.get("mismatches", []) or []
+    mismatch_count = len(mismatches)
+
+    if mismatch_count:
         add(
             "warning",
-            "Hidden HTML contains suspicious content — review the message carefully.",
-            key="hidden_html",
-        )
-    if content_analysis.get("quishing_risk") and not phishy_qr_hits:
-        add(
-            "warning",
-            "QR-phishing indicators were detected — verify any QR-derived link before using it.",
-            key="quishing_risk",
+            "One or more link destinations do not match the sender’s domain. This may indicate impersonation.",
+            key="domain_mismatch",
         )
 
-    risk_label_norm = _safe_lower(risk_label)
-    if risk_label_norm in {"critical", "high"}:
-        if not phishy_qr_hits and not risky_attachments:
-            add(
-                "critical",
-                "Do NOT click links or open attachments. Report to security immediately.",
-                key="high_risk_action",
-            )
-        add(
-            "info",
-            "Quarantine or delete the message and await guidance from security.",
-            key="quarantine",
-        )
-    elif risk_label_norm == "medium":
-        add(
-            "warning",
-            "Exercise caution. Verify the sender through a trusted channel before acting.",
-            key="verify_sender",
-        )
-        add(
-            "info",
-            "If unsure, forward the message to security for review.",
-            key="forward_security",
-        )
-    else:
-        add(
-            "info",
-            "No strong automated threat indicators were detected.",
-            key="no_strong_threats",
-        )
+    link_total = 0
+    blacklisted_count = 0
+    brand_impersonation_count = 0
+    pattern_count = 0
 
-    seen_link_classes: Set[str] = set()
+    seen_issue_classes: Set[str] = set()
+
     for link_obj in (enriched_links or [])[:MAX_SUGGESTION_INPUT_LINKS]:
-        url = _safe_str(link_obj.get("url"))
+        link_total += 1
+
         tags = {_safe_lower(t) for t in (link_obj.get("tags") or [])}
         reasons = {_safe_lower(r) for r in (link_obj.get("reasons") or [])}
 
@@ -1494,76 +1642,144 @@ def generate_recommendations(
         is_homograph = "homograph" in tags or "homograph" in reasons
         is_impersonation = "impersonation" in tags or "impersonation" in reasons
         is_brand_impostor = "brand_impostor" in tags or "brand_impostor" in reasons
+        is_brand_mismatch = "brand_mismatch" in tags or "brand_mismatch" in reasons
 
-        if is_ip and "ip" not in seen_link_classes:
-            add(
-                "warning",
-                "Some links use raw IP addresses — verify them carefully.",
-                key="raw_ip_links",
-            )
-            seen_link_classes.add("ip")
-        if is_http and "http" not in seen_link_classes:
-            add(
-                "warning",
-                "Some links use plain HTTP instead of HTTPS — avoid entering credentials.",
-                key="plain_http_links",
-            )
-            seen_link_classes.add("http")
-        if is_short and "short" not in seen_link_classes:
-            add(
-                "warning",
-                "Shortened URLs were detected — expand them before trusting the destination.",
-                key="shortened_links",
-            )
-            seen_link_classes.add("short")
-        if is_tld and "tld" not in seen_link_classes:
-            add(
-                "warning",
-                "Some links use suspicious top-level domains — be cautious.",
-                key="suspicious_tld_links",
-            )
-            seen_link_classes.add("tld")
-        if is_blacklisted and url and url not in seen_link_classes:
-            add(
-                "critical",
-                f"Link {url} is on a known blacklist.",
-                key=f"blacklisted_link:{url}",
-            )
-            seen_link_classes.add(url)
-        if is_homograph and url:
-            add(
-                "warning",
-                f"Link {url} may use lookalike characters to imitate a trusted brand.",
-                key=f"homograph:{url}",
-            )
-        if is_impersonation and url and url not in seen_link_classes:
-            add(
-                "warning",
-                f"Link {url} appears to imitate a known brand.",
-                key=f"impersonation:{url}",
-            )
-            seen_link_classes.add(url)
-        if is_brand_impostor and url and url not in seen_link_classes:
-            add(
-                "warning",
-                f"Link {url} may be attempting brand impersonation.",
-                key=f"brand_impostor:{url}",
-            )
-            seen_link_classes.add(url)
+        if is_blacklisted:
+            blacklisted_count += 1
+
+        if is_homograph or is_impersonation or is_brand_impostor or is_brand_mismatch:
+            brand_impersonation_count += 1
+
+        if is_ip:
+            seen_issue_classes.add("ip")
+        if is_http:
+            seen_issue_classes.add("http")
+        if is_short:
+            seen_issue_classes.add("short")
+        if is_tld:
+            seen_issue_classes.add("tld")
+        if is_blacklisted:
+            seen_issue_classes.add("blacklisted")
+        if is_homograph:
+            seen_issue_classes.add("homograph")
+        if is_impersonation or is_brand_impostor or is_brand_mismatch:
+            seen_issue_classes.add("brand")
+
+    if blacklisted_count > 0:
+        add(
+            "critical",
+            "At least one link destination is known to be malicious. Do not interact with the message.",
+            key="blacklisted_links",
+        )
+
+    if brand_impersonation_count > 0 and blacklisted_count == 0:
+        add(
+            "warning",
+            "Several link destinations appear to imitate a trusted brand. Verify the sender through a known channel before acting.",
+            key="brand_impersonation_links",
+        )
+
+    if {"ip", "http", "short", "tld"} & seen_issue_classes:
+        parts = []
+        if "ip" in seen_issue_classes:
+            parts.append("raw IP addresses")
+        if "http" in seen_issue_classes:
+            parts.append("plain HTTP")
+        if "short" in seen_issue_classes:
+            parts.append("shortened links")
+        if "tld" in seen_issue_classes:
+            parts.append("suspicious top-level domains")
+
+        add(
+            "warning",
+            f"Some links use risky delivery patterns such as {', '.join(parts)}. Check the destination before opening them.",
+            key="link_patterns",
+        )
+
+    if content_analysis.get("hidden_html_detected"):
+        add(
+            "warning",
+            "Hidden HTML contains suspicious content. Review the message carefully.",
+            key="hidden_html",
+        )
+
+    if content_analysis.get("quishing_risk") and not phishy_qr_hits:
+        add(
+            "warning",
+            "QR-phishing indicators were detected. Verify any QR-derived destination before using it.",
+            key="quishing_risk",
+        )
 
     high_risk_keywords = {"password", "login", "verify", "credentials", "bank"}
     matched_tokens: Set[str] = set()
     for phrase in suspicious_words or []:
         for token in re.findall(r"[a-zA-Z0-9]+", _safe_str(phrase).lower()):
             matched_tokens.add(token)
+
     if matched_tokens & high_risk_keywords:
         add(
             "warning",
-            "Credential-related terms were detected — verify the destination before entering passwords.",
+            "Credential-related language was detected. Confirm the request through a trusted channel before entering sensitive information.",
             key="credential_terms",
         )
 
-    ordered = sorted(recs.values(), key=lambda item: (item[0], item[1]))
+    risk_label_norm = _safe_lower(risk_label)
+
+    serious_signals_present = any(
+        [
+            phishy_qr_hits,
+            risky_attachments,
+            blacklisted_count > 0,
+            brand_impersonation_count > 0,
+            mismatch_count > 0,
+            bool(seen_issue_classes),
+            bool(matched_tokens & high_risk_keywords),
+            bool(content_analysis.get("hidden_html_detected")),
+            bool(content_analysis.get("quishing_risk")),
+            bool((header_spoof.get("flags") or [])),
+            bool((header_spoof.get("auth_score") or {}).get("fail_count", 0) >= 2),
+        ]
+    )
+
+    if risk_label_norm in {"critical", "high"}:
+        add(
+            "critical",
+            "Do not click links or open attachments. Report the message to security immediately.",
+            key="high_risk_action",
+        )
+        add(
+            "info",
+            "Isolate the message or delete it according to your organization’s policy.",
+            key="quarantine",
+        )
+    elif risk_label_norm == "medium":
+        add(
+            "warning",
+            "Exercise caution. Verify the sender through a trusted channel before responding.",
+            key="verify_sender",
+        )
+        add(
+            "info",
+            "If anything looks unexpected, forward the message to security for review.",
+            key="forward_security",
+        )
+    else:
+
+        if not serious_signals_present and not recs:
+            add(
+                "info",
+                "No strong automated threat indicators were detected. Review unexpected requests before taking action.",
+                key="no_strong_threats",
+            )
+
+    if not recs:
+        add(
+            "info",
+            "No strong automated threat indicators were detected. Review unexpected requests before taking action.",
+            key="fallback_low_risk",
+        )
+
+    ordered = sorted(recs.values(), key=lambda item: (item[0], item[2]))
     return [item[1] for item in ordered[:max_recommendations]]
 
 
@@ -1802,16 +2018,64 @@ def analyze_email(email_text: Any, include_ai_debug: bool = False) -> Dict[str, 
     composite_score = _coerce_int(scores.get("composite", 0))
     risk_label = str(scores.get("risk_label") or _label_from_score(composite_score))
 
+    domain_check = scores.get("domain_check", {}) or {}
+    enriched = enrich_links(all_links, sender_brand=sender_brand)
+    link_risks = compute_link_risks(enriched, domain_check)
+    suspicious_link_entries = [x for x in link_risks if x.get("is_suspicious")]
+    suspicious_link_urls = _unique_str_list(
+        [x.get("url") for x in suspicious_link_entries]
+    )
+
+    qr_link_entries: List[Dict[str, Any]] = []
+    seen_urls = set(suspicious_link_urls)
+    for qr_url in decoded_qr_payloads:
+        if not qr_url or qr_url in seen_urls:
+            continue
+        qr_link_entries.append(
+            {
+                "url": qr_url,
+                "domain": get_domain(qr_url),
+                "risk_score": max(LINK_SUSPICIOUS_SCORE_THRESHOLD, 65),
+                "tags": ["qr", "decoded_qr"],
+                "reasons": ["qr_code_payload", "decoded_from_attachment_or_message"],
+                "is_suspicious": True,
+                "verdict": "suspicious",
+                "source": "qr_code",
+            }
+        )
+        seen_urls.add(qr_url)
+
+    qr_urls = {entry["url"] for entry in qr_link_entries}
+    if qr_link_entries:
+        link_risks = link_risks + qr_link_entries
+        suspicious_link_entries = suspicious_link_entries + qr_link_entries
+        suspicious_link_urls = _unique_str_list(
+            [x.get("url") for x in suspicious_link_entries]
+        )
+
     try:
         flagged_heuristic = _normalize_url_list(
-            flag_suspicious_links(" ".join(all_links), sender_brand=sender_brand)
+            flag_suspicious_links(
+                " ".join(all_links + decoded_qr_payloads),
+                sender_brand=sender_brand,
+            )
         )
     except Exception:
         flagged_heuristic = []
 
-    domain_check = scores.get("domain_check", {}) or {}
-    enriched = enrich_links(flagged_heuristic or all_links, sender_brand=sender_brand)
-    link_risks = compute_link_risks(enriched, domain_check)
+    # Keep heuristic output only when it agrees with the structured risk model.
+    heuristic_urls = set(flagged_heuristic)
+    if heuristic_urls:
+        kept_urls = [
+            u for u in suspicious_link_urls if (u in heuristic_urls) or (u in qr_urls)
+        ]
+        suspicious_link_urls = _unique_str_list(kept_urls or suspicious_link_urls)
+        if suspicious_link_urls:
+            suspicious_link_entries = [
+                x
+                for x in suspicious_link_entries
+                if x.get("url") in suspicious_link_urls or x.get("url") in qr_urls
+            ]
 
     header_spoof = _call_header_spoof(
         headers.get("from"),
@@ -1826,10 +2090,9 @@ def analyze_email(email_text: Any, include_ai_debug: bool = False) -> Dict[str, 
         risk_score=composite_score,
         risk_label=risk_label,
         headers=headers,
-        suspicious_links=flagged_heuristic
-        or _normalize_url_list([x.get("url") for x in link_risks]),
+        suspicious_links=suspicious_link_urls,
         suspicious_words=suspicious_words,
-        enriched_links=enriched,
+        enriched_links=suspicious_link_entries,
         domain_check=domain_check,
         header_spoof=header_spoof,
         content_analysis=content_analysis,
@@ -1848,7 +2111,12 @@ def analyze_email(email_text: Any, include_ai_debug: bool = False) -> Dict[str, 
         },
         "scores": _build_scores_block(scores),
         "signals": {
-            "suspicious_links": link_risks,
+            "links": _build_link_analysis_block(
+                observed_links=all_links,
+                link_risks=link_risks,
+                decoded_qr_payloads=decoded_qr_payloads,
+            ),
+            "suspicious_links": suspicious_link_entries,
             "matched_phrases": suspicious_words,
             "suspicious_words": suspicious_words,
             "header_spoofing": _build_header_spoofing_block(header_spoof, headers),

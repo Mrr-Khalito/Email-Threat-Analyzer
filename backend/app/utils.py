@@ -1221,11 +1221,6 @@ def parse_received_headers(received_headers: List[str]) -> Dict[str, Any]:
 # HTML / email body extraction
 # ---------------------------------------------------------------------
 class _HTMLVisibilityExtractor(HTMLParser):
-    """
-    Lightweight HTML parser that separates visible text from suspicious hidden text.
-    It is intentionally conservative: hidden text is only marked suspicious when
-    it is actually likely to be used for obfuscation/phishing.
-    """
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -1360,8 +1355,7 @@ class _HTMLVisibilityExtractor(HTMLParser):
             reason = item.get("reason")
             if not text:
                 continue
-            # Conservative gating:
-            # Only escalate if hidden text has strong obfuscation traits or includes interactive content.
+
             if (
                 _contains_url(text)
                 or _contains_form_control(text)
@@ -1380,11 +1374,7 @@ class _HTMLVisibilityExtractor(HTMLParser):
 
 
 def extract_hidden_html_text(html_text: str) -> List[str]:
-    """
-    Return only hidden HTML text that looks suspicious enough to matter.
-    Benign formatting, accessibility helpers, or simple layout-only hidden
-    fragments are intentionally not treated as threat signals.
-    """
+
     if not html_text:
         return []
     parser = _HTMLVisibilityExtractor()
@@ -1404,9 +1394,7 @@ def extract_hidden_html_text(html_text: str) -> List[str]:
 
 
 def analyze_html_visibility(html_text: str) -> Dict[str, Any]:
-    """
-    Structured HTML visibility analysis used by the analyzer/scoring layer.
-    """
+
     if not html_text:
         return {
             "visible_text": "",

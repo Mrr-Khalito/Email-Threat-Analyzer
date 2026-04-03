@@ -17,21 +17,6 @@ logger = logging.getLogger(__name__)
 BASE_DIR = Path(__file__).resolve().parent.parent / "data"
 DOMAIN_BLACKLIST_FILE = BASE_DIR / "domains.json"
 
-# ---------------------------------------------------------------------
-# Conservative, production-oriented NLP rules
-# ---------------------------------------------------------------------
-#
-# Design goals:
-# - Treat benign HTML structure as normal unless it contains actual hidden
-#   coercive or credential-harvesting content.
-# - Prefer contextual scoring over binary flags.
-# - Keep outputs stable and backward-compatible for downstream scoring.
-# - Preserve external dataset-driven behavior instead of hardcoding large lists.
-#
-# This module intentionally leans on app.utils for low-level parsing and
-# canonicalization, while keeping NLP and social-engineering logic here.
-# ---------------------------------------------------------------------
-
 
 def unique_list(items: Sequence[Any]) -> List[Any]:
     seen: Set[Any] = set()
@@ -98,10 +83,7 @@ def _strip_html_tags(html_text: str) -> str:
 
 
 def _extract_visible_text_from_html(html_text: str) -> str:
-    """
-    Extracts user-visible text only. Hidden elements are intentionally ignored
-    here; they are handled separately and conservatively elsewhere.
-    """
+
     if not html_text:
         return ""
     text = re.sub(r"<!--.*?-->", " ", html_text, flags=re.DOTALL)
@@ -813,11 +795,7 @@ def extract_hidden_html_text(html_text: str) -> List[str]:
 def _hidden_html_risk_score(
     html_text: str, hidden_fragments: Sequence[str]
 ) -> Tuple[int, List[str]]:
-    """
-    Hidden HTML is only penalized when it looks deliberately evasive or coercive.
-    Plain formatting, accessibility text, and inline-image scaffolding should not
-    trigger strong risk.
-    """
+
     if not html_text and not hidden_fragments:
         return 0, []
 
