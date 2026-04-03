@@ -682,7 +682,7 @@
 
   .recommendation-text {
     color: hsl(var(--muted-foreground));
-    font-style: normal;
+    font-style: italic;
     line-height: 1.55;
   }
 

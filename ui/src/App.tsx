@@ -175,10 +175,10 @@ function normalizeRiskLabel(value: unknown, score: number): RiskLabel {
     return label;
   }
 
-  if (score >= 80) return "Critical";
-  if (score >= 60) return "High";
-  if (score >= 30) return "Medium";
-  if (score > 0) return "Low";
+  if (score >= 85) return "Critical";
+  if (score >= 65) return "High";
+  if (score >= 35) return "Medium";
+  if (score > 5) return "Low";
   return "Safe";
 }
 
@@ -539,7 +539,32 @@ function App() {
             technical={result?.scores.components.technical ?? 0}
             linguistic={result?.scores.components.linguistic ?? 0}
             social={result?.scores.components.social_engineering ?? 0}
+            domain={result?.scores.components.domain ?? 0}
+            aiScore={result?.scores.components.ai ?? 0}
           />
+        </section>
+
+        <section className="component-section">
+          <div className="recommendations-container">
+            <h3 className="recommendations-header">Analysis summary</h3>
+            {result ? (
+              <div className="recommendations-list">
+                <div className="recommendation-item">
+                  Message subject: {result.message.subject || "(none)"}
+                </div>
+                <div className="recommendation-item">
+                  Sender: {result.message.from || "(unknown)"}
+                </div>
+                <div className="recommendation-item">
+                  Reply-To: {result.message.reply_to || "(unknown)"}
+                </div>
+              </div>
+            ) : (
+              <div className="recommendation-text">
+                Analzye to see the summary
+              </div>
+            )}
+          </div>
         </section>
 
         <section className="component-section">
