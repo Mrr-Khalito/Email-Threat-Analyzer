@@ -5,41 +5,41 @@
   :root {
     color-scheme: light;
 
-    --background: 210 16% 96%;
-    --foreground: 215 14% 12%;
+    --background: 220 18% 89%;
+    --foreground: 222 47% 11%;
 
-    --card: 210 20% 98%;
-    --card-foreground: 215 14% 12%;
+    --card: 220 22% 94%;
+    --card-foreground: 222 47% 11%;
 
-    --muted: 210 16% 93%;
-    --muted-foreground: 215 10% 40%;
+    --muted: 220 16% 87%;
+    --muted-foreground: 215 16% 42%;
 
-    --primary: 210 60% 46%;
+    --primary: 221 83% 56%;
     --primary-foreground: 210 100% 98%;
 
-    --accent: 155 45% 48%;
+    --accent: 168 76% 38%;
     --accent-foreground: 210 100% 98%;
 
-    --danger: 6 65% 48%;
-    --warning: 32 80% 55%;
+    --danger: 0 72% 52%;
+    --warning: 38 92% 55%;
 
-    --border: 215 18% 86%;
-    --input: 210 18% 97%;
-    --ring: 210 70% 50%;
+    --border: 220 14% 82%;
+    --input: 220 22% 96%;
+    --ring: 221 83% 56%;
 
-    --safe: 150 45% 40%;
-    --domain: 255 55% 58%;
-    --ai: 195 65% 48%;
+    --safe: 152 60% 38%;
+    --domain: 262 78% 62%;
+    --ai: 193 85% 45%;
 
-    --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
-    --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.06);
-    --shadow-lg: 0 16px 45px rgba(15, 23, 42, 0.08);
+    --shadow-sm: 0 2px 4px rgba(15, 23, 42, 0.06);
+    --shadow-md: 0 14px 34px rgba(15, 23, 42, 0.10);
+    --shadow-lg: 0 28px 80px rgba(15, 23, 42, 0.14);
 
     --radius-xs: 0.5rem;
-    --radius-sm: 0.75rem;
-    --radius-md: 1rem;
-    --radius-lg: 1.35rem;
-    --radius-xl: 1.75rem;
+    --radius-sm: 0.85rem;
+    --radius-md: 1.1rem;
+    --radius-lg: 1.5rem;
+    --radius-xl: 2rem;
 
     --space-2xs: 0.25rem;
     --space-xs: 0.5rem;
@@ -50,17 +50,23 @@
     --space-2xl: 3rem;
 
     --glass: 255 255 255;
-    --glass-opacity: 0.55;
-    --glass-border: 255 255 255 / 0.35;
+    --glass-opacity: 0.72;
+    --glass-border: 255 255 255 / 0.45;
 
     --app-bg:
-      radial-gradient(circle at top left, color-mix(in srgb, hsl(var(--primary)) 10%, transparent) 0%, transparent 40%),
-      radial-gradient(circle at top right, color-mix(in srgb, hsl(var(--accent)) 8%, transparent) 0%, transparent 38%),
-      linear-gradient(180deg, hsl(var(--background)) 0%, color-mix(in srgb, hsl(var(--background)) 92%, white 8%) 100%);
+      radial-gradient(circle at top left,
+        color-mix(in srgb, hsl(var(--primary)) 8%, transparent) 0%,
+        transparent 42%),
+      radial-gradient(circle at bottom right,
+        color-mix(in srgb, hsl(var(--accent)) 6%, transparent) 0%,
+        transparent 45%),
+      linear-gradient(180deg,
+        hsl(var(--background)) 0%,
+        color-mix(in srgb, hsl(var(--background)) 96%, white 4%) 100%);
 
     --surface-bg:
       linear-gradient(180deg,
-        color-mix(in srgb, hsl(var(--card)) 96%, white 4%) 0%,
+        color-mix(in srgb, hsl(var(--card)) 97%, white 3%) 0%,
         hsl(var(--card)) 100%);
   }
 
