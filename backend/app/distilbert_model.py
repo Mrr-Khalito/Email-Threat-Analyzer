@@ -25,7 +25,10 @@ DEFAULT_DEVICE = (
 HF_REPO_ID = os.getenv(
     "DISTILBERT_HF_REPO_ID", "Mrr-Khalito/email-threat-distilbert"
 )
-HF_TOKEN = os.getenv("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")
+
+# Read token from environment only.
+# Set either DISTILBERT_HF_TOKEN or HF_TOKEN in the shell before starting Uvicorn.
+HF_TOKEN = os.getenv("DISTILBERT_HF_TOKEN") or os.getenv("HF_TOKEN")
 
 COMMON_HEADERS = (
     "from:",
@@ -182,17 +185,20 @@ class DistilBERTModel:
         logger.info("Loading DistilBERT model from Hugging Face repo: %s", self.hf_repo_id)
         logger.info("Using device: %s", self.device)
 
+        if not self.hf_token:
+            raise RuntimeError(
+                "Missing Hugging Face token. Set DISTILBERT_HF_TOKEN or HF_TOKEN before starting the app."
+            )
+
         tokenizer_kwargs = {
             "pretrained_model_name_or_path": self.hf_repo_id,
             "use_fast": True,
+            "token": self.hf_token,
         }
         model_kwargs = {
             "pretrained_model_name_or_path": self.hf_repo_id,
+            "token": self.hf_token,
         }
-
-        if self.hf_token:
-            tokenizer_kwargs["token"] = self.hf_token
-            model_kwargs["token"] = self.hf_token
 
         self.tokenizer = AutoTokenizer.from_pretrained(**tokenizer_kwargs)
 
