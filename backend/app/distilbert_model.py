@@ -6,7 +6,6 @@ import os
 import re
 import threading
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 
 # Keep tokenizer / BLAS threading conservative for small API workers.
@@ -17,13 +16,16 @@ os.environ.setdefault("JOBLIB_MULTIPROCESSING", "0")
 
 logger = logging.getLogger(__name__)
 
-BASE_DIR = Path(__file__).resolve().parent
-
 DEFAULT_MAX_LENGTH = 512
 DEFAULT_PHISHING_THRESHOLD = 0.50
 DEFAULT_DEVICE = (
     "cuda" if os.getenv("DISTILBERT_DEVICE", "").lower() == "cuda" else "cpu"
 )
+
+HF_REPO_ID = os.getenv(
+    "DISTILBERT_HF_REPO_ID", "Mrr-Khalito/email-threat-distilbert"
+)
+HF_TOKEN = os.getenv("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")
 
 COMMON_HEADERS = (
     "from:",
@@ -64,13 +66,13 @@ QUOTE_MARKERS = (
 
 try:
     import torch  # type: ignore
-except Exception as exc:  # pragma: no cover - dependency optional in some deployments
+except Exception as exc:  # pragma: no cover
     torch = None  # type: ignore
     logger.warning("PyTorch unavailable: %s", exc)
 
 try:
     from transformers import AutoModelForSequenceClassification, AutoTokenizer  # type: ignore
-except Exception as exc:  # pragma: no cover - dependency optional in some deployments
+except Exception as exc:  # pragma: no cover
     AutoModelForSequenceClassification = None  # type: ignore
     AutoTokenizer = None  # type: ignore
     logger.warning("Transformers unavailable: %s", exc)
@@ -102,73 +104,6 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
-def _dedupe_paths(paths: List[Path]) -> List[Path]:
-    out: List[Path] = []
-    seen: set[str] = set()
-    for p in paths:
-        try:
-            key = str(p.resolve())
-        except Exception:
-            key = str(p)
-        if key not in seen:
-            seen.add(key)
-            out.append(p)
-    return out
-
-
-def _candidate_model_paths() -> List[Path]:
-    env_path = os.getenv("DISTILBERT_MODEL_PATH")
-    candidates: List[Path] = []
-
-    if env_path:
-        candidates.append(Path(env_path).expanduser())
-
-    candidates.extend(
-        [
-            BASE_DIR.parent / "distilbert" / "model",
-            BASE_DIR.parent / "distilBERT" / "model",
-            BASE_DIR.parent / "distliBERT" / "model",
-            Path.cwd() / "distilbert" / "model",
-            Path.cwd() / "distilBERT" / "model",
-            Path.cwd() / "distliBERT" / "model",
-        ]
-    )
-
-    return _dedupe_paths(candidates)
-
-
-def _looks_like_model_dir(path: Path) -> bool:
-    if not path.exists() or not path.is_dir():
-        return False
-
-    has_config = (path / "config.json").exists()
-    has_tokenizer = any(
-        (path / name).exists()
-        for name in (
-            "tokenizer.json",
-            "tokenizer_config.json",
-            "vocab.txt",
-            "special_tokens_map.json",
-        )
-    )
-    has_model = any(
-        (path / name).exists()
-        for name in (
-            "model.safetensors",
-            "pytorch_model.bin",
-            "tf_model.h5",
-            "flax_model.msgpack",
-        )
-    )
-    return has_config and (has_tokenizer or has_model)
-
-
-def _looks_like_model_file(path: Path) -> bool:
-    if not path.exists() or not path.is_file():
-        return False
-    return path.suffix.lower() in {".bin", ".pt", ".safetensors"}
-
-
 @dataclass
 class DistilBertPrediction:
     source: str
@@ -194,9 +129,10 @@ class DistilBertPrediction:
 
 
 class DistilBERTModel:
-
     def __init__(self) -> None:
-        self.model_path: Optional[Path] = self._resolve_model_path()
+        self.model_source: str = "hf"
+        self.hf_repo_id: str = HF_REPO_ID
+        self.hf_token: Optional[str] = HF_TOKEN
         self.device = self._resolve_device()
         self.threshold = self._resolve_threshold()
         self.max_length_override = self._resolve_max_length_override()
@@ -210,23 +146,13 @@ class DistilBERTModel:
         self.available = False
         self.load_error: Optional[str] = None
 
-        if self.model_path is None:
-            self.load_error = "DistilBERT model path not found"
-            logger.warning(
-                "DistilBERT model path not found. Checked: %s",
-                ", ".join(str(p) for p in _candidate_model_paths()),
-            )
-            return
-
         if (
             torch is None
             or AutoTokenizer is None
             or AutoModelForSequenceClassification is None
         ):
             self.load_error = "Required ML dependencies are unavailable"
-            logger.warning(
-                "DistilBERT model cannot load because dependencies are missing"
-            )
+            logger.warning("DistilBERT model cannot load because dependencies are missing")
             return
 
         try:
@@ -234,7 +160,7 @@ class DistilBERTModel:
             self.available = True
         except Exception as exc:
             self.load_error = str(exc)
-            logger.exception("Failed to initialize DistilBERT model: %s", exc)
+            logger.exception("Failed to initialize DistilBERT model from Hugging Face: %s", exc)
 
     def _resolve_device(self) -> Any:
         if torch is None:
@@ -252,45 +178,36 @@ class DistilBERTModel:
         value = _env_int("DISTILBERT_MAX_LENGTH", DEFAULT_MAX_LENGTH)
         return max(32, min(int(value), 4096))
 
-    def _resolve_model_path(self) -> Optional[Path]:
-        for candidate in _candidate_model_paths():
-            try:
-                if candidate.is_dir() and _looks_like_model_dir(candidate):
-                    return candidate
-                if candidate.is_file() and _looks_like_model_file(candidate):
-                    return candidate
-            except Exception:
-                continue
-        return None
-
     def _load_model(self) -> None:
-        assert self.model_path is not None
-
-        logger.info("Loading DistilBERT model from %s", self.model_path)
+        logger.info("Loading DistilBERT model from Hugging Face repo: %s", self.hf_repo_id)
         logger.info("Using device: %s", self.device)
 
-        model_path_str = str(self.model_path)
+        tokenizer_kwargs = {
+            "pretrained_model_name_or_path": self.hf_repo_id,
+            "use_fast": True,
+        }
+        model_kwargs = {
+            "pretrained_model_name_or_path": self.hf_repo_id,
+        }
 
-        self.tokenizer = AutoTokenizer.from_pretrained(
-            model_path_str,
-            local_files_only=True,
-            use_fast=True,
-        )
+        if self.hf_token:
+            tokenizer_kwargs["token"] = self.hf_token
+            model_kwargs["token"] = self.hf_token
+
+        self.tokenizer = AutoTokenizer.from_pretrained(**tokenizer_kwargs)
 
         try:
             self.model = AutoModelForSequenceClassification.from_pretrained(
-                model_path_str,
-                local_files_only=True,
+                **model_kwargs,
                 low_cpu_mem_usage=True,
             )
         except Exception:
             logger.warning(
-                "low_cpu_mem_usage load failed; retrying standard model load",
+                "low_cpu_mem_usage HF load failed; retrying standard model load",
                 exc_info=True,
             )
             self.model = AutoModelForSequenceClassification.from_pretrained(
-                model_path_str,
-                local_files_only=True,
+                **model_kwargs,
             )
 
         self.model.to(self.device)
@@ -301,8 +218,9 @@ class DistilBERTModel:
         self.phishing_label_id, self.legit_label_id = self._resolve_label_ids()
 
         logger.info(
-            "DistilBERT ready | path=%s | device=%s | max_length=%s | labels=%s",
-            self.model_path,
+            "DistilBERT ready | source=%s | repo=%s | device=%s | max_length=%s | labels=%s",
+            self.model_source,
+            self.hf_repo_id,
             self.device,
             self.max_length,
             self.id2label,
@@ -425,7 +343,6 @@ class DistilBERTModel:
             lower = line.lower()
 
             if in_headers and re.match(r"^[A-Za-z0-9-]+:\s", line):
-                # Skip RFC5322 header lines in raw email dumps.
                 continue
 
             in_headers = False
@@ -449,7 +366,6 @@ class DistilBERTModel:
 
         cleaned = " ".join(kept_lines)
 
-        # Replace high-signal entities with placeholders to reduce token noise.
         cleaned = re.sub(
             r"https?://\S+|www\.\S+", " [URL] ", cleaned, flags=re.IGNORECASE
         )
@@ -549,7 +465,8 @@ class DistilBERTModel:
     def status(self) -> Dict[str, Any]:
         return {
             "available": bool(self.available),
-            "model_path": str(self.model_path) if self.model_path else None,
+            "model_source": self.model_source,
+            "hf_repo_id": self.hf_repo_id,
             "device": str(self.device),
             "threshold": self.threshold,
             "max_length": self.max_length,
@@ -615,7 +532,6 @@ class DistilBERTModel:
                 payload["debug"] = debug
             return payload
 
-        # Conservative aggregation: keep the strongest phishing signal.
         final_phishing_prob = max(phishing_probs)
         final_label = "phishing" if final_phishing_prob >= self.threshold else "legit"
         final_confidence = (
@@ -656,9 +572,6 @@ class DistilBERTModel:
         return float(self.predict(text)["score"])
 
     def close(self) -> None:
-        """
-        Best-effort resource cleanup for shutdown hooks.
-        """
         try:
             if self.model is not None and torch is not None:
                 self.model.to("cpu")
@@ -705,7 +618,8 @@ def initialize_distilbert_model(
         if verbose:
             if model.available:
                 logger.info(
-                    "DistilBERT initialization complete at %s", model.model_path
+                    "DistilBERT initialization complete via Hugging Face repo %s",
+                    model.hf_repo_id,
                 )
             else:
                 logger.warning(
@@ -729,9 +643,6 @@ def predict_phishing(
 
 
 def shutdown_distilbert_model() -> None:
-    """
-    Explicitly release the singleton model and associated resources.
-    """
     global _model_instance
     with _model_lock:
         if _model_instance is not None:
@@ -742,7 +653,6 @@ def shutdown_distilbert_model() -> None:
     gc.collect()
 
 
-# Backward-compatible alias retained for external callers.
 model_instance: Optional[DistilBERTModel] = None
 
 __all__ = [
