@@ -376,16 +376,13 @@ export default function SuspiciousLinks({ links }: Props) {
                 </div>
 
                 {selected?.reasons?.length ? (
-                  <div className="space-y-2">
+                  <div className="surface-muted space-y-2 p-4">
                     <p className="kicker">
                       Reasons
                     </p>
-                    <ul className="space-y-2 text-sm text-secondary">
+                    <ul className="reasons-list">
                       {selected.reasons.map((reason) => (
-                        <li
-                          key={reason}
-                          className="surface-muted px-3 py-2"
-                        >
+                        <li key={reason}>
                           {reason}
                         </li>
                       ))}
@@ -394,7 +391,7 @@ export default function SuspiciousLinks({ links }: Props) {
                 ) : null}
 
                 {selected?.tags?.length ? (
-                  <div className="flex flex-wrap gap-2">
+                  <div className="flex flex-wrap gap-2 pt-1">
                     {selected.tags.map((tag) => (
                       <Badge
                         key={tag}
@@ -417,7 +414,7 @@ export default function SuspiciousLinks({ links }: Props) {
                   </div>
                 ) : null}
 
-                <div className="flex flex-wrap justify-end gap-2">
+                <div className="modal-actions">
                   {modalMode === "inspect" ? (
                     <>
                       <Button
