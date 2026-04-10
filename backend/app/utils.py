@@ -83,6 +83,10 @@ def _load_json_file(path: Path) -> Any:
         return {}
 
 
+def _safe_lower(value: Any) -> str:
+    return str(value or "").strip().lower()
+
+
 def _strip_trailing_dot(domain: str) -> str:
     return domain.rstrip(".") if domain else domain
 
@@ -601,7 +605,7 @@ from urllib.parse import parse_qsl, quote, unquote, urlsplit, urlunsplit, urlpar
 logger = logging.getLogger(__name__)
 
 
-def _call_if_exists(name: str, *args, default=None, **kwargs) -> Any:
+def _call_if_exists(name: str, *args, default=None, **kwargs):
     fn = globals().get(name)
     if callable(fn):
         try:
@@ -676,9 +680,7 @@ def _extract_root_domain_fallback(host: str) -> str:
     return ".".join(labels[-2:])
 
 
-def _normalize_host_for_analysis(host: str | None) -> str:
-    if not host:
-        return ""
+def _normalize_host_for_analysis(host: str) -> str:
     host = _safe_lower(host)
     if not host:
         return ""
@@ -691,8 +693,8 @@ def _normalize_host_for_analysis(host: str | None) -> str:
         pass
 
     host = host.strip("[]")
-    result = _call_if_exists("_normalize_domain_name", host, default=host)
-    host = _safe_lower(result if result else host)
+    host = _call_if_exists("_normalize_domain_name", host, default=host)
+    host = _safe_lower(host)
 
     # Keep punycode as ASCII for evidence stability; decode only for comparison/display.
     return host
@@ -727,8 +729,7 @@ def _safe_percent_decode_component(value: str) -> str:
     fn = globals().get("safe_percent_decode_component")
     if callable(fn):
         try:
-            result = fn(value)
-            return str(result) if result is not None else ""
+            return fn(value)
         except Exception as exc:
             logger.debug("safe_percent_decode_component failed for %r: %s", value, exc)
     try:
@@ -908,7 +909,7 @@ def is_shortener(url: str) -> bool:
 
 
 def is_domain_whitelisted(domain: Optional[str]) -> bool:
-    d = _normalize_host_for_analysis(domain or "")
+    d = _normalize_host_for_analysis(domain)
     if not d:
         return False
 
@@ -917,7 +918,7 @@ def is_domain_whitelisted(domain: Optional[str]) -> bool:
 
     # Only exact brand domains and their real subdomains are whitelisted.
     for bd in KNOWN_BRANDS.values():
-        bd_norm = _normalize_host_for_analysis(bd or "")
+        bd_norm = _normalize_host_for_analysis(bd)
         if not bd_norm:
             continue
         if d == bd_norm or d.endswith("." + bd_norm):
@@ -1217,8 +1218,8 @@ def detect_mixed_scripts(s: str, ignore_ascii_digits: bool = True) -> Dict[str, 
 def compute_brand_similarity_score(
     domain: Optional[str], brand: Optional[str]
 ) -> Dict[str, Any]:
-    domain_norm = _normalize_host_for_analysis(domain or "" if domain else "")
-    brand_norm = _normalize_host_for_analysis(brand or "" if brand else "")
+    domain_norm = _normalize_host_for_analysis(domain or "")
+    brand_norm = _normalize_host_for_analysis(brand or "")
     if not domain_norm or not brand_norm:
         return {"score": 0, "method": None, "matched": False}
 
@@ -1263,7 +1264,7 @@ def detect_homograph(domain: str, brand: Optional[str]) -> Dict[str, Any]:
     if not domain:
         return res
 
-    norm = _normalize_host_for_analysis(domain or "")
+    norm = _normalize_host_for_analysis(domain)
     res["normalized"] = norm
     if not norm:
         return res
@@ -1315,7 +1316,7 @@ def _get_brand_for_domain(domain: Optional[str]) -> Optional[str]:
     if not domain:
         return None
 
-    domain = _normalize_host_for_analysis(domain or "")
+    domain = _normalize_host_for_analysis(domain)
     if not domain:
         return None
 
@@ -1463,11 +1464,7 @@ def _worst_result(results: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
 
 
 def compute_auth_technical_score(parsed_auth: Dict[str, Any]) -> Dict[str, Any]:
-    breakdown: Dict[str, Optional[Dict[str, Any]]] = {
-        "spf": None,
-        "dkim": None,
-        "dmarc": None,
-    }
+    breakdown = {"spf": None, "dkim": None, "dmarc": None}
     score = 0
     fail_count = 0
     missing_count = 0
@@ -1980,9 +1977,7 @@ def parse_attachments_from_raw(raw_email: bytes) -> List[Dict[str, Any]]:
                 continue
 
             try:
-                payload = part.get_payload(decode=True)
-                if not isinstance(payload, bytes):
-                    payload = b""
+                payload = part.get_payload(decode=True) or b""
             except Exception:
                 try:
                     raw_payload = part.get_payload()
@@ -2004,7 +1999,7 @@ def parse_attachments_from_raw(raw_email: bytes) -> List[Dict[str, Any]]:
             )
             qr_payloads: List[str] = []
 
-            if (payload and content_type.startswith("image/")) or ext in {
+            if content_type.startswith("image/") or ext in {
                 "png",
                 "jpg",
                 "jpeg",
@@ -2100,7 +2095,7 @@ def check_header_spoof(
             logger.debug("Invalid origin IP: %s", origin_ip)
 
     if from_domain:
-        norm_from = _normalize_domain_name(from_domain or "")
+        norm_from = _normalize_domain_name(from_domain)
         try:
             hom = _detect_homograph_sender_domain(norm_from or "")
             if hom:
