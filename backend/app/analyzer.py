@@ -46,6 +46,8 @@ from app.utils import (
     try_decode_qr_from_image_bytes,
 )
 
+from app.url_analysis import analyze_url_live, explain_url_analysis
+
 try:
     from PIL import Image, ImageOps
 except Exception:  # pragma: no cover - optional dependency
@@ -70,7 +72,7 @@ except Exception:  # pragma: no cover - optional dependency
 logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).resolve().parent.parent / "data"
-ANALYZE_CONFIG_PATH = BASE_DIR / "analyze.json"
+ANALYZE_CONFIG_PATH = BASE_DIR / "analysis_profile.json"
 
 MAX_MIME_PARTS = 250
 MAX_SUGGESTION_INPUT_LINKS = 50
@@ -88,7 +90,7 @@ def _load_analyze_config() -> Dict[str, Any]:
         data = json.load(handle)
 
     if not isinstance(data, dict):
-        raise ValueError("analyze.json must contain a top-level JSON object")
+        raise ValueError("analysis_profile.json must contain a top-level JSON object")
 
     required_keys = (
         "HIGH_RISK_EXTENSIONS",
@@ -98,7 +100,7 @@ def _load_analyze_config() -> Dict[str, Any]:
     )
     missing = [key for key in required_keys if key not in data]
     if missing:
-        raise KeyError(f"Missing required analyze.json keys: {', '.join(missing)}")
+        raise KeyError(f"Missing required analysis_profile.json keys: {', '.join(missing)}")
 
     return data
 
@@ -1311,8 +1313,6 @@ def enrich_links(
             tags.append("blacklisted")
             reasons.append("blacklisted")
 
-        # Brand-mismatch checks are only meaningful when we have a sender brand.
-        # Without that context, the domain relationship is often too noisy to be actionable.
         try:
             det = detect_suspicious_domain(url, sender_brand) if sender_brand else {}
             for t in det.get("tags", []) or []:
@@ -1332,12 +1332,35 @@ def enrich_links(
             if r not in reasons:
                 reasons.append(r)
 
+        live_analysis = analyze_url_live(url, sender_brand=sender_brand)
+        live_evidence = live_analysis.get("evidence", []) or []
+        live_verdict = _safe_lower(live_analysis.get("verdict"))
+        live_summary = _safe_str(live_analysis.get("summary") or "")
+
+        for item in live_evidence:
+            if not isinstance(item, dict):
+                continue
+            signal = _safe_lower(item.get("signal"))
+            if signal and signal not in reasons:
+                reasons.append(signal)
+            if signal in {"blacklisted_domain", "non_public_ip", "ip_literal", "mixed_scripts", "lookalike", "credential_capture_form"}:
+                tag = signal if signal != "blacklisted_domain" else "blacklisted"
+                if tag not in tags:
+                    tags.append(tag)
+        if live_verdict in {"suspicious", "malicious"}:
+            for tag in ("live_analysis", live_verdict):
+                if tag not in tags:
+                    tags.append(tag)
+        if live_summary:
+            reasons.append(live_summary)
+
         whitelisted = False
         try:
             if domain and is_domain_whitelisted(domain):
                 whitelisted = True
                 tags = [t for t in tags if t != "blacklisted"]
-                reasons.append("whitelisted_domain")
+                if "whitelisted_domain" not in reasons:
+                    reasons.append("whitelisted_domain")
         except Exception:
             pass
 
@@ -1348,6 +1371,8 @@ def enrich_links(
                 "tags": _unique_preserve(tags),
                 "reasons": _unique_preserve(reasons),
                 "whitelisted": whitelisted,
+                "analysis": live_analysis,
+                "analysis_explanation": explain_url_analysis(live_analysis),
             }
         )
     return enriched
@@ -1373,6 +1398,10 @@ def compute_link_risks(
         tags = [_safe_lower(t) for t in (entry.get("tags") or [])]
         reasons = [_safe_lower(r) for r in (entry.get("reasons") or [])]
         whitelisted = bool(entry.get("whitelisted"))
+        analysis = entry.get("analysis") if isinstance(entry.get("analysis"), dict) else {}
+        live_score = _coerce_int(analysis.get("risk_score", 0), 0)
+        live_verdict = _safe_lower(analysis.get("verdict"))
+        live_status = _safe_lower(analysis.get("analysis_status"))
 
         for extra in mismatch_map.get(str(url), []):
             extra = _safe_lower(extra)
@@ -1381,11 +1410,37 @@ def compute_link_risks(
 
         total = 0
         seen: Set[str] = set()
+        weak_weights = {
+            "http": 4,
+            "plain_http": 6,
+            "short": 10,
+            "shortener": 10,
+            "suspicious_tld": 8,
+            "tld": 8,
+            "suspicious_keyword": 10,
+            "brand_mismatch": 8,
+            "brand_appears": 8,
+            "suspicious_domain": 10,
+            "brand_stuffing": 8,
+            "phishing_bait": 12,
+            "credential_lure": 12,
+            "qr": 18,
+            "decoded_qr": 20,
+        }
         for item in tags + reasons:
             if not item or item in seen:
                 continue
             seen.add(item)
-            total += TAG_WEIGHTS.get(item, 10)
+            total += weak_weights.get(item, TAG_WEIGHTS.get(item, 8))
+
+        if live_score > 0:
+            total = max(total, live_score)
+        if live_verdict == "malicious":
+            total = max(total, 85)
+        elif live_verdict == "suspicious":
+            total = max(total, 45)
+        elif live_status in {"network_error", "redirect_limit", "error"}:
+            total = max(total, min(total, 35))
 
         explicit_high_risk = any(
             item
@@ -1401,18 +1456,27 @@ def compute_link_risks(
                 "brand_impersonation",
                 "credential_lure",
                 "phishing_bait",
+                "live_analysis",
             }
             for item in tags + reasons
-        )
+        ) or live_verdict == "malicious"
 
-        if whitelisted and total < 60:
+        if whitelisted and total < 60 and live_verdict != "malicious":
             total = max(0, total - 20)
 
         risk_score = min(int(round(total)), MAX_SCORE)
         is_suspicious = bool(
             explicit_high_risk or risk_score >= LINK_SUSPICIOUS_SCORE_THRESHOLD
         )
-        verdict = "suspicious" if is_suspicious else "benign"
+        if live_verdict == "safe" and risk_score < 35 and not explicit_high_risk:
+            is_suspicious = False
+        verdict = "malicious" if live_verdict == "malicious" or risk_score >= 70 else ("suspicious" if is_suspicious else "benign")
+        explanation = list(entry.get("analysis_explanation") or explain_url_analysis(analysis))
+        if verdict != "benign":
+            explanation.append(f"Computed link verdict: {verdict} (risk score {risk_score}).")
+            signal_list = _unique_str_list(tags + reasons)
+            if signal_list:
+                explanation.append("Key signals: " + ", ".join(signal_list[:5]))
 
         results.append(
             {
@@ -1423,6 +1487,15 @@ def compute_link_risks(
                 "reasons": reasons,
                 "is_suspicious": is_suspicious,
                 "verdict": verdict,
+                "analysis": analysis,
+                "analysis_status": live_status,
+                "final_url": analysis.get("final_url") or url,
+                "redirect_count": analysis.get("redirect_count", 0),
+                "status_code": analysis.get("status_code"),
+                "content_type": analysis.get("content_type"),
+                "summary": analysis.get("summary"),
+                "evidence": analysis.get("evidence", []),
+                "analysis_explanation": explanation,
             }
         )
 
@@ -1431,6 +1504,7 @@ def compute_link_risks(
 
 
 def _build_link_analysis_block(
+
     observed_links: List[str],
     link_risks: List[Dict[str, Any]],
     decoded_qr_payloads: List[str],
@@ -1529,6 +1603,46 @@ def generate_recommendations(
         p for a in attachments for p in (a.get("qr_payloads") or [])
     )
     phishy_qr_hits = [a for a in attachments if a.get("qr_phishing_risk")]
+    live_suspicious_links = [
+        a
+        for a in (enriched_links or [])
+        if _safe_lower(a.get("verdict")) in {"suspicious", "malicious"}
+        or _coerce_int(a.get("risk_score", 0), 0) >= LINK_SUSPICIOUS_SCORE_THRESHOLD
+    ]
+    live_malicious_links = [
+        a for a in live_suspicious_links if _safe_lower(a.get("verdict")) == "malicious"
+    ]
+
+    if live_malicious_links:
+        worst = sorted(
+            live_malicious_links,
+            key=lambda item: _coerce_int(item.get("risk_score", 0), 0),
+            reverse=True,
+        )[0]
+        details = []
+        if worst.get("final_url"):
+            details.append(f"final destination {worst.get('final_url')}")
+        if worst.get("summary"):
+            details.append(_safe_str(worst.get("summary")))
+        if worst.get("redirect_count"):
+            details.append(f"{_coerce_int(worst.get('redirect_count'), 0)} redirects")
+        add(
+            "critical",
+            f"Live URL analysis marked a destination as malicious ({'; '.join(details) or 'strong malicious signals'}). Treat the message as unsafe.",
+            key="live_malicious_link",
+        )
+    elif live_suspicious_links:
+        worst = sorted(
+            live_suspicious_links,
+            key=lambda item: _coerce_int(item.get("risk_score", 0), 0),
+            reverse=True,
+        )[0]
+        detail = worst.get("summary") or worst.get("final_url") or worst.get("url")
+        add(
+            "warning",
+            f"Live URL analysis found suspicious behavior around {detail}. Verify the destination through a trusted bookmark or direct navigation.",
+            key="live_suspicious_link",
+        )
 
     risky_attachments = []
     for attachment in attachments:
@@ -2001,6 +2115,8 @@ def analyze_email(email_text: Any, include_ai_debug: bool = False) -> Dict[str, 
     )
 
     all_links = _collect_candidate_links(headers, body, email_text, content_analysis)
+    enriched = enrich_links(all_links, sender_brand=sender_brand)
+    link_risks = compute_link_risks(enriched, {})
 
     scores = compute_composite_score(
         ai_text,
@@ -2012,6 +2128,7 @@ def analyze_email(email_text: Any, include_ai_debug: bool = False) -> Dict[str, 
         auth_results_header=headers.get("auth_results"),
         received_headers=headers.get("received"),
         ai_prediction=ai_prediction,
+        live_link_analysis=link_risks,
         include_ai_debug=include_ai_debug,
     )
 
@@ -2019,7 +2136,6 @@ def analyze_email(email_text: Any, include_ai_debug: bool = False) -> Dict[str, 
     risk_label = str(scores.get("risk_label") or _label_from_score(composite_score))
 
     domain_check = scores.get("domain_check", {}) or {}
-    enriched = enrich_links(all_links, sender_brand=sender_brand)
     link_risks = compute_link_risks(enriched, domain_check)
     suspicious_link_entries = [x for x in link_risks if x.get("is_suspicious")]
     suspicious_link_urls = _unique_str_list(
@@ -2054,28 +2170,14 @@ def analyze_email(email_text: Any, include_ai_debug: bool = False) -> Dict[str, 
         )
 
     try:
-        flagged_heuristic = _normalize_url_list(
+        _ = _normalize_url_list(
             flag_suspicious_links(
                 " ".join(all_links + decoded_qr_payloads),
                 sender_brand=sender_brand,
             )
         )
     except Exception:
-        flagged_heuristic = []
-
-    # Keep heuristic output only when it agrees with the structured risk model.
-    heuristic_urls = set(flagged_heuristic)
-    if heuristic_urls:
-        kept_urls = [
-            u for u in suspicious_link_urls if (u in heuristic_urls) or (u in qr_urls)
-        ]
-        suspicious_link_urls = _unique_str_list(kept_urls or suspicious_link_urls)
-        if suspicious_link_urls:
-            suspicious_link_entries = [
-                x
-                for x in suspicious_link_entries
-                if x.get("url") in suspicious_link_urls or x.get("url") in qr_urls
-            ]
+        pass
 
     header_spoof = _call_header_spoof(
         headers.get("from"),

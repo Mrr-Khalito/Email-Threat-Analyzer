@@ -1,3 +1,5 @@
+import { Badge, Card, CardBody, CardHeader } from "./ui";
+
 type Props = {
   suggestions: string[];
 };
@@ -11,10 +13,8 @@ const uniquePreserveOrder = (items: string[]): string[] => {
   for (const item of items) {
     const cleaned = cleanSuggestion(item);
     if (!cleaned) continue;
-
     const key = cleaned.toLowerCase();
     if (seen.has(key)) continue;
-
     seen.add(key);
     out.push(cleaned);
   }
@@ -26,27 +26,38 @@ export default function Recommendations({ suggestions }: Props) {
   const cleanedSuggestions = uniquePreserveOrder(suggestions || []);
 
   return (
-    <section
-      className="recommendations-container"
-      role="region"
-      aria-live="polite"
-      aria-labelledby="recommendations-heading"
-    >
-      <h3 id="recommendations-heading" className="recommendations-header">
-        Suggestions
-      </h3>
-
-      {cleanedSuggestions.length > 0 ? (
-        <ul className="recommendations-list">
-          {cleanedSuggestions.map((suggestion, index) => (
-            <li key={`${index}-${suggestion}`} className="recommendation-item">
-              {suggestion}
-            </li>
-          ))}
-        </ul>
-      ) : (
-        <div className="recommendation-text">No suggestions available</div>
-      )}
-    </section>
+    <Card>
+      <CardHeader>
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <h3 className="text-base font-semibold text-slate-50 sm:text-lg">
+              Recommendations
+            </h3>
+            <p className="mt-1 text-sm text-slate-400">
+              Actionable next steps based on the analysis.
+            </p>
+          </div>
+          <Badge tone="info">{cleanedSuggestions.length}</Badge>
+        </div>
+      </CardHeader>
+      <CardBody>
+        {cleanedSuggestions.length > 0 ? (
+          <ul className="space-y-3">
+            {cleanedSuggestions.map((suggestion) => (
+              <li
+                key={suggestion}
+                className="rounded-2xl border border-slate-800 bg-slate-950/50 px-4 py-3 text-sm leading-6 text-slate-300"
+              >
+                {suggestion}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="text-sm italic text-slate-400">
+            No suggestions available.
+          </p>
+        )}
+      </CardBody>
+    </Card>
   );
 }

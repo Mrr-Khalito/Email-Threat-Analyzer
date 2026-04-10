@@ -1,4 +1,5 @@
 import React, { useId, useRef, useState } from "react";
+import { Button, Card, CardBody, CardHeader, cx } from "./ui";
 
 type Props = {
   email: string;
@@ -8,6 +9,7 @@ type Props = {
   onFileLoaded: (text: string) => void;
   onClear: () => void;
   onDownload: () => void;
+  hasResult: boolean;
 };
 
 const SAMPLE_EMAIL = `From: Account Security <alerts@northbridge-financial.com>
@@ -44,6 +46,7 @@ const EmailInput: React.FC<Props> = ({
   onFileLoaded,
   onClear,
   onDownload,
+  hasResult,
 }) => {
   const textareaId = useId();
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -73,7 +76,7 @@ const EmailInput: React.FC<Props> = ({
     }
 
     if (file.size > MAX_FILE_BYTES) {
-      setFileError("File too large (max 1 MB).");
+      setFileError("File too large (max 5 MB).");
       setFileName(null);
       resetFileInput();
       return;
@@ -120,120 +123,134 @@ const EmailInput: React.FC<Props> = ({
   };
 
   const handleShortcut = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    const isEnter = e.key === "Enter";
-    const ctrlOrCmd = e.ctrlKey || e.metaKey;
-
-    if (isEnter && ctrlOrCmd && !loading && email.trim()) {
+    if (
+      e.key === "Enter" &&
+      (e.ctrlKey || e.metaKey) &&
+      !loading &&
+      email.trim()
+    ) {
       e.preventDefault();
       onAnalyze();
     }
   };
 
+  const canAnalyze = Boolean(email.trim()) && !loading;
+
   return (
-    <div className="email-input-container">
-      <div className="email-input-top">
-        <label htmlFor={textareaId} className="email-input-label">
-          Paste email (headers + body) or upload{" "}
-          <span className="muted">(.eml, .txt)</span>
+    <Card>
+      <CardHeader>
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+          <div>
+            <h2 className="text-lg font-semibold text-slate-50 sm:text-xl">
+              Analyze an email
+            </h2>
+            <p className="mt-1 text-sm text-slate-400">
+              Paste full headers + body, or upload a .eml/.txt file.
+            </p>
+          </div>
+          <div className="rounded-full border border-slate-800 bg-slate-950/50 px-3 py-1 text-xs font-medium text-slate-400">
+            Ctrl/Cmd + Enter to analyze
+          </div>
+        </div>
+      </CardHeader>
+
+      <CardBody className="space-y-4">
+        <label
+          htmlFor={textareaId}
+          className="block text-sm font-medium text-slate-200"
+        >
+          Email content
         </label>
-        <div className="keyboard-hint" aria-hidden="true">
-          Ctrl + Enter to analyze
+        <textarea
+          id={textareaId}
+          ref={textareaRef}
+          value={email}
+          onChange={(e) => setEmail(e.target.value)}
+          onKeyDown={handleShortcut}
+          placeholder="From: example@example.com"
+          className={cx(
+            "min-h-64 w-full rounded-2xl border border-slate-800 bg-slate-950/60 px-4 py-4 text-sm leading-7 text-slate-100 shadow-inner outline-none transition placeholder:text-slate-500 focus:border-cyan-500/50 focus:ring-2 focus:ring-cyan-500/15",
+            "resize-y",
+          )}
+          aria-label="Email content input"
+          spellCheck={false}
+        />
+
+        <div className="flex flex-col gap-3 rounded-2xl border border-slate-800 bg-slate-950/40 p-4 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex flex-wrap items-center gap-3">
+            <Button
+              type="button"
+              variant="secondary"
+              onClick={() => fileInputRef.current?.click()}
+            >
+              Choose file
+            </Button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".eml,.txt"
+              onChange={handleFile}
+              className="hidden"
+            />
+
+            <Button type="button" variant="ghost" onClick={handleLoadSample}>
+              Load sample
+            </Button>
+
+            <Button type="button" variant="ghost" onClick={handleClear}>
+              Clear
+            </Button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3">
+            {fileName ? (
+              <span
+                className="max-w-[18rem] truncate rounded-full border border-slate-800 bg-slate-900 px-3 py-1 text-sm text-slate-300"
+                title={fileName}
+              >
+                {fileName}
+              </span>
+            ) : null}
+
+            <Button
+              type="button"
+              variant="secondary"
+              onClick={onDownload}
+              disabled={!hasResult}
+            >
+              Download JSON
+            </Button>
+            <Button
+              type="button"
+              variant="primary"
+              onClick={onAnalyze}
+              disabled={!canAnalyze}
+              aria-busy={loading}
+            >
+              {loading ? "Analyzing…" : "Analyze email"}
+            </Button>
+          </div>
         </div>
-      </div>
 
-      <textarea
-        id={textareaId}
-        ref={textareaRef}
-        value={email}
-        onChange={(e) => setEmail(e.target.value)}
-        onKeyDown={handleShortcut}
-        placeholder="From: example@example.com"
-        className="email-textarea"
-        aria-label="Email content input"
-        spellCheck={false}
-      />
+        <div className="grid gap-3 md:grid-cols-2">
+          <div className="rounded-2xl border border-slate-800 bg-slate-950/40 px-4 py-3 text-sm text-slate-400">
+            Upload files up to 5 MB. Accepted formats: .eml and .txt.
+          </div>
+          <div className="rounded-2xl border border-slate-800 bg-slate-950/40 px-4 py-3 text-sm text-slate-400">
+            Use the sample to test the full analysis flow quickly.
+          </div>
+        </div>
 
-      <div className="email-input-actions">
-        <div
-          className="file-control"
-          role="group"
-          aria-label="Upload email file"
-        >
-          <button
-            type="button"
-            className="file-input-btn"
-            onClick={() => fileInputRef.current?.click()}
-            aria-haspopup="dialog"
-            aria-label="Choose file to upload"
+        {fileError ? (
+          <div
+            role="alert"
+            className="rounded-2xl border border-red-500/20 bg-red-500/10 px-4 py-3 text-sm text-red-200"
           >
-            Choose file
-          </button>
-
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".eml,.txt"
-            onChange={handleFile}
-            className="file-input"
-            aria-hidden="true"
-            tabIndex={-1}
-            style={{ display: "none" }}
-          />
-        </div>
-
-        {fileName && (
-          <span className="file-name" title={fileName} aria-live="polite">
-            {fileName}
-          </span>
-        )}
-
-        <button
-          type="button"
-          onClick={onAnalyze}
-          disabled={loading || !email.trim()}
-          className="btn-primary"
-          aria-disabled={loading || !email.trim()}
-          title="Analyze email"
-        >
-          {loading ? "Analyzing..." : "Analyze"}
-        </button>
-
-        <button
-          type="button"
-          onClick={handleClear}
-          className="btn-secondary"
-          title="Clear email input"
-        >
-          Clear
-        </button>
-
-        <button
-          type="button"
-          onClick={handleLoadSample}
-          className="btn-secondary"
-          title="Load sample email"
-        >
-          Load Sample
-        </button>
-
-        <button
-          type="button"
-          onClick={onDownload}
-          disabled={!email.trim()}
-          className="btn-success"
-          aria-disabled={!email.trim()}
-          title="Download analysis JSON (if available)"
-        >
-          Download JSON
-        </button>
-      </div>
-
-      {fileError && (
-        <div role="alert" className="file-error" aria-live="polite">
-          {fileError}
-        </div>
-      )}
-    </div>
+            {fileError}
+          </div>
+        ) : null}
+      </CardBody>
+    </Card>
   );
 };
 

@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
-DATA_PATH = Path(__file__).resolve().parent.parent / "data" / "datasets.json"
+DATA_PATH = Path(__file__).resolve().parent.parent / "data" / "keyword_profiles.json"
 MAX_SCORE = 100
 
 # Legacy constants retained for compatibility with existing callers.
@@ -54,7 +54,7 @@ try:
     if not isinstance(_DATA, dict):
         _DATA = {}
 except Exception as exc:
-    logger.error("Failed to load datasets.json: %s", exc)
+    logger.error("Failed to load keyword_profiles.json: %s", exc)
     _DATA = {}
 
 
@@ -95,7 +95,7 @@ _REQUIRED_KEYS = [
 ]
 for key in _REQUIRED_KEYS:
     if key not in _DATA:
-        logger.warning("datasets.json is missing key: %s", key)
+        logger.warning("keyword_profiles.json is missing key: %s", key)
 
 # -------------------------------------------------------------------
 # EXTERNAL MODULES
@@ -1212,6 +1212,7 @@ def compute_composite_score(
     received_headers: Optional[List[str]] = None,
     ai_prediction: Optional[Dict[str, Any]] = None,
     ai_text: Optional[str] = None,
+    live_link_analysis: Optional[List[Dict[str, Any]]] = None,
     include_ai_debug: bool = False,
 ) -> Dict[str, object]:
     all_links = all_links or []
@@ -1222,16 +1223,40 @@ def compute_composite_score(
     domain_mismatches = domain_check.get("mismatches", []) or []
     suspicious_links = domain_check.get("suspicious_links", []) or []
 
+    live_flagged_links: Set[str] = set()
+    live_link_scores: List[int] = []
+    live_malicious_count = 0
+    live_suspicious_count = 0
+    for item in live_link_analysis or []:
+        if not isinstance(item, dict):
+            continue
+        url = _normalize_link(
+            item.get("final_url")
+            or item.get("normalized_url")
+            or item.get("original_url")
+            or ""
+        )
+        verdict = _safe_lower(item.get("verdict"))
+        risk_score = _safe_int(item.get("risk_score", 0), 0)
+        if url:
+            live_link_scores.append(risk_score)
+        if verdict in {"suspicious", "malicious"}:
+            if url:
+                live_flagged_links.add(url)
+            live_suspicious_count += 1
+            if verdict == "malicious":
+                live_malicious_count += 1
+
     flagged_by_heuristic = {
         _normalize_link(x) for x in (flag_suspicious_links(normalized_links) or [])
     }
     flagged_from_domain = {
-        _normalize_link(entry.get("url"))
+        _normalize_link(entry.get("url") or "")
         for entry in suspicious_links
         if isinstance(entry, dict) and entry.get("url")
     }
     combined_flagged_links = {
-        x for x in flagged_by_heuristic | flagged_from_domain if x
+        x for x in flagged_by_heuristic | flagged_from_domain | live_flagged_links if x
     }
 
     attachment_analysis = analyze_attachment_signals(attachments)
@@ -1290,6 +1315,10 @@ def compute_composite_score(
         technical_base = min(100, technical_base + 9 * tech_flags["short_count"])
     if tech_flags["qr_count"] > 0:
         technical_base = min(100, technical_base + 12 * tech_flags["qr_count"])
+    if live_link_scores:
+        technical_base = max(technical_base, min(100, max(live_link_scores)))
+        if live_malicious_count > 0:
+            technical_base = max(technical_base, 78)
     if attachment_score >= 80:
         technical_base = max(technical_base, 74)
 
@@ -1349,6 +1378,10 @@ def compute_composite_score(
     ai_score_percent = clamp_score(float(ai_pred.get("score", 0.0)) * 100.0)
     ai_label = _safe_lower(ai_pred.get("label", "unknown"))
     ai_confidence = clamp_score(float(ai_pred.get("confidence", 0.0)) * 100.0)
+
+    max_link_score = max(
+        max_link_score, max(live_link_scores) if live_link_scores else 0
+    )
 
     final_composite, fusion_details = _build_fusion_boosts(
         rule_composite,

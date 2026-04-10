@@ -34,9 +34,9 @@ except Exception:
 # Paths / configuration
 # ---------------------------------------------------------------------
 BASE_DIR = Path(__file__).resolve().parent.parent / "data"
-DOMAINS_FILE = BASE_DIR / "domains.json"
-OTHERS_FILE = BASE_DIR / "others.json"
-DATASETS_FILE = BASE_DIR / "datasets.json"
+DOMAIN_REPUTATION_FILE = BASE_DIR / "domain_reputation.json"
+URL_HEURISTICS_FILE = BASE_DIR / "url_heuristics.json"
+KEYWORD_PROFILES_FILE = BASE_DIR / "keyword_profiles.json"
 
 # Bounded / conservative patterns
 URL_REGEX = re.compile(r"""(?ix)
@@ -423,9 +423,9 @@ def _parse_style_tokens(style: str) -> Set[str]:
 class DatasetManager:
     def __init__(
         self,
-        domains_path: Path = DOMAINS_FILE,
-        others_path: Path = OTHERS_FILE,
-        datasets_path: Path = DATASETS_FILE,
+        domains_path: Path = DOMAIN_REPUTATION_FILE,
+        others_path: Path = URL_HEURISTICS_FILE,
+        datasets_path: Path = KEYWORD_PROFILES_FILE,
     ):
         self.domains_path = domains_path
         self.others_path = others_path
@@ -593,39 +593,259 @@ KEYWORD_MULTIPLIERS: Dict[str, float] = datasets.keyword_multipliers
 # ---------------------------------------------------------------------
 # Domain / URL normalization
 # ---------------------------------------------------------------------
+import ipaddress
+import logging
+import re
+from difflib import SequenceMatcher
+from functools import lru_cache
+from html.parser import HTMLParser
+from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import parse_qsl, quote, unquote, urlsplit, urlunsplit, urlparse
+
+logger = logging.getLogger(__name__)
+
+
+def _call_if_exists(name: str, *args, default=None, **kwargs):
+    fn = globals().get(name)
+    if callable(fn):
+        try:
+            return fn(*args, **kwargs)
+        except Exception as exc:
+            logger.debug("%s failed for %r: %s", name, args, exc)
+    return default
+
+
+def _safe_lower(value: Any) -> str:
+    return "" if value is None else str(value).strip().lower()
+
+
+def _strip_edge_punctuation(value: str) -> str:
+    if not value:
+        return ""
+    value = re.sub(r"[\u200b-\u200f\uFEFF]", "", str(value))
+    value = value.strip()
+    value = re.sub(r"^[\s\(\[\{\"'<>]+", "", value)
+    value = re.sub(r"[\s\)\]\}\"'<>.,;:!]+$", "", value)
+    return value
+
+
+def _coerce_parseable_url(value: str) -> str:
+    s = _strip_edge_punctuation(value)
+    if not s:
+        return ""
+
+    s = re.sub(r"[\u200b-\u200f\uFEFF]", "", s).strip()
+
+    # Protocol-relative URLs.
+    if s.startswith("//"):
+        return "http:" + s
+
+    # Bare host / host:port / host/path.
+    if not re.match(r"^[a-zA-Z][a-zA-Z0-9+\-.]*://", s):
+        looks_like_host = _call_if_exists("_looks_like_host", s, default=None)
+        if looks_like_host is None:
+            looks_like_host = bool(
+                re.match(r"^(?:[^/\s?#@:]+)(?::\d{1,5})?(?:[/?#]|$)", s)
+            )
+        if looks_like_host:
+            s = "http://" + s
+
+    return s
+
+
+def _extract_root_domain_fallback(host: str) -> str:
+    host = _safe_lower(host)
+    if not host:
+        return ""
+
+    try:
+        ipaddress.ip_address(host)
+        return host
+    except Exception:
+        pass
+
+    if _HAVE_TLDEXTRACT:
+        try:
+            res = tldextract.extract(host)  # type: ignore[attr-defined]
+            if res.domain and res.suffix:
+                return f"{res.domain}.{res.suffix}"
+            if res.domain:
+                return res.domain
+        except Exception as exc:
+            logger.debug("tldextract failed for %s: %s", host, exc)
+
+    labels = [label for label in host.split(".") if label]
+    if len(labels) <= 2:
+        return ".".join(labels)
+    return ".".join(labels[-2:])
+
+
+def _normalize_host_for_analysis(host: str) -> str:
+    host = _safe_lower(host)
+    if not host:
+        return ""
+
+    # Keep IPs stable and exact.
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        return host.strip("[]")
+    except Exception:
+        pass
+
+    host = host.strip("[]")
+    host = _call_if_exists("_normalize_domain_name", host, default=host)
+    host = _safe_lower(host)
+
+    # Keep punycode as ASCII for evidence stability; decode only for comparison/display.
+    return host
+
+
+def _safe_decode_punycode(host: str) -> str:
+    host = _safe_lower(host)
+    if not host:
+        return ""
+    decoded = _call_if_exists("_try_decode_punycode", host, default=None)
+    if decoded:
+        return _safe_lower(decoded)
+    return host
+
+
+def _safe_replace_lookalikes(host: str) -> str:
+    host = _safe_lower(host)
+    if not host:
+        return ""
+    replaced = _call_if_exists("_replace_lookalikes_cached", host, default=None)
+    if replaced:
+        return _safe_lower(replaced)
+    # Conservative fallback only.
+    return host.translate(
+        str.maketrans({"0": "o", "1": "l", "3": "e", "5": "s", "7": "t"})
+    )
+
+
+def _safe_percent_decode_component(value: str) -> str:
+    if not value:
+        return ""
+    fn = globals().get("safe_percent_decode_component")
+    if callable(fn):
+        try:
+            return fn(value)
+        except Exception as exc:
+            logger.debug("safe_percent_decode_component failed for %r: %s", value, exc)
+    try:
+        return unquote(value)
+    except Exception:
+        return value
+
+
+def _safe_host_from_url_like(value: str) -> str:
+    host = _call_if_exists("_host_from_url_like", value, default=None)
+    if host:
+        return _safe_lower(host)
+
+    try:
+        parsed = urlsplit(_coerce_parseable_url(value))
+        if parsed.hostname:
+            return _safe_lower(parsed.hostname)
+    except Exception:
+        pass
+
+    m = re.match(
+        r"^(?:[^/\s?#@:]+@)?([^/\s?#:]+)(?::\d{1,5})?(?:[/?#]|$)",
+        _strip_edge_punctuation(value),
+    )
+    return _safe_lower(m.group(1)) if m else _safe_lower(value)
+
+
+def _strip_default_port(scheme: str, hostport: str) -> str:
+    if not hostport or hostport.startswith("["):
+        return hostport
+    if ":" not in hostport:
+        return hostport
+
+    host, port = hostport.rsplit(":", 1)
+    if not port.isdigit():
+        return hostport
+
+    pnum = int(port)
+    if (scheme == "http" and pnum == 80) or (scheme == "https" and pnum == 443):
+        return host
+    return hostport
+
+
+def _normalize_query_keep_order(query: str) -> str:
+    if not query:
+        return ""
+
+    try:
+        pairs = parse_qsl(query, keep_blank_values=True, strict_parsing=False)
+    except Exception:
+        return _safe_percent_decode_component(query)
+
+    out = []
+    for k, v in pairs:
+        k2 = _safe_percent_decode_component(k)
+        v2 = _safe_percent_decode_component(v)
+        out.append(f"{quote(k2, safe='-._~')}={quote(v2, safe='-._~')}")
+    return "&".join(out)
+
+
 def get_domain(url_or_host: str) -> str:
     if not url_or_host:
         return ""
-    s = str(url_or_host).strip()
+
+    s = _strip_edge_punctuation(str(url_or_host))
+    s = re.sub(r"^(?:mailto:)+", "", s, flags=re.IGNORECASE)
+
     try:
-        parsed = urlparse(s)
-        if parsed.hostname:
-            return _extract_domain_from_host(parsed.hostname)
+        parsed = urlsplit(_coerce_parseable_url(s))
+        host = parsed.hostname or _safe_host_from_url_like(s)
     except Exception:
-        pass
-    m = re.match(r"^(?:https?://)?([^/\s?#]+)", s)
-    return _extract_domain_from_host(m.group(1)) if m else _safe_lower(s)
+        host = _safe_host_from_url_like(s)
+
+    host = _normalize_host_for_analysis(host)
+    if not host:
+        return ""
+
+    # Return registrable/root domain when possible, but keep IPs exact.
+    root = _extract_root_domain_fallback(host)
+    return root or host
 
 
 def get_domain_from_email(addr: Optional[str]) -> Optional[str]:
     if not addr:
         return None
-    s = re.sub(r"[\[\]\(\)]", "", str(addr))
-    s = re.sub(r"mailto:", "", s, flags=re.IGNORECASE)
+
+    s = _strip_edge_punctuation(str(addr))
+    s = re.sub(r"^(?:mailto:)+", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"[\[\]\(\)]", "", s)
+
+    # Prefer the domain after @ if present.
     m = re.search(r"@([^\s>;,]+)", s)
     if m:
-        return _normalize_domain_name(m.group(1))
+        domain = _normalize_host_for_analysis(m.group(1))
+        return domain or None
+
     if "@" not in s and "." in s:
-        return _normalize_domain_name(s)
+        domain = _normalize_host_for_analysis(s)
+        return domain or None
+
     return None
 
 
 def get_domain_parts(domain: Optional[str]) -> Dict[str, Optional[str]]:
     if not domain:
         return {"subdomain": None, "root": None, "tld": None}
-    domain = _normalize_domain_name(domain)
+
+    domain = _normalize_host_for_analysis(domain or "")
     if not domain:
         return {"subdomain": None, "root": None, "tld": None}
+
+    try:
+        ipaddress.ip_address(domain)
+        return {"subdomain": None, "root": domain, "tld": None}
+    except Exception:
+        pass
 
     if _HAVE_TLDEXTRACT:
         try:
@@ -641,11 +861,14 @@ def get_domain_parts(domain: Optional[str]) -> Dict[str, Optional[str]]:
         except Exception as exc:
             logger.debug("tldextract failed for %s: %s", domain, exc)
 
-    labels = domain.split(".")
+    labels = [label for label in domain.split(".") if label]
+    if not labels:
+        return {"subdomain": None, "root": None, "tld": None}
     if len(labels) == 1:
-        return {"subdomain": None, "root": domain, "tld": None}
+        return {"subdomain": None, "root": labels[0], "tld": None}
     if len(labels) == 2:
-        return {"subdomain": None, "root": domain, "tld": labels[-1]}
+        return {"subdomain": None, "root": ".".join(labels), "tld": labels[-1]}
+
     return {
         "subdomain": ".".join(labels[:-2]),
         "root": ".".join(labels[-2:]),
@@ -655,11 +878,17 @@ def get_domain_parts(domain: Optional[str]) -> Dict[str, Optional[str]]:
 
 def is_ip_url(url: str) -> bool:
     try:
-        parsed = urlparse(url)
-        host = parsed.hostname or _host_from_url_like(url)
+        parsed = urlsplit(_coerce_parseable_url(url))
+        host = parsed.hostname or _safe_host_from_url_like(url)
     except Exception:
-        host = _host_from_url_like(url)
-    return _is_ip_host(host)
+        host = _safe_host_from_url_like(url)
+
+    host = host.strip("[]")
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except Exception:
+        return False
 
 
 def is_plain_http(url: str) -> bool:
@@ -667,103 +896,166 @@ def is_plain_http(url: str) -> bool:
 
 
 def is_shortener(url: str) -> bool:
-    domain = get_domain(url)
+    domain = _normalize_host_for_analysis(get_domain(url))
+    if not domain:
+        return False
+
     if domain in SHORTENER_DOMAINS:
         return True
+
     parts = get_domain_parts(domain)
-    root = parts.get("root") or domain
+    root = _normalize_host_for_analysis(parts.get("root") or domain)
     return bool(root and root in SHORTENER_DOMAINS)
 
 
 def is_domain_whitelisted(domain: Optional[str]) -> bool:
-    d = _normalize_domain_name(domain)
+    d = _normalize_host_for_analysis(domain)
     if not d:
         return False
-    if d in GLOBAL_SAFE_DOMAINS or d in TRUSTED_DOMAINS:
+
+    if d in GLOBAL_SAFE_DOMAINS or d in TRUSTED_DOMAINS or d in SAFE_HTTP_DEFAULTS:
         return True
-    if d in SAFE_HTTP_DEFAULTS:
-        return True
+
+    # Only exact brand domains and their real subdomains are whitelisted.
     for bd in KNOWN_BRANDS.values():
-        if d == bd or d.endswith("." + bd):
+        bd_norm = _normalize_host_for_analysis(bd)
+        if not bd_norm:
+            continue
+        if d == bd_norm or d.endswith("." + bd_norm):
             return True
+
     return False
 
 
 def normalize_url(url: str) -> str:
+    """
+    Stable, evidence-preserving normalization:
+    - keeps the original host as the host (no lookalike substitution)
+    - lowercases scheme/host
+    - strips default ports
+    - decodes safe percent-encodings in path/query only
+    - preserves query order
+    """
     if not url:
-        return url
-    url = str(url).strip()
-    url = re.sub(r"^[('\"\[]+", "", url)
-    url = re.sub(r"[\.,;:\)\]\!]+$", "", url)
+        return ""
 
-    if not re.match(r"^[a-zA-Z][a-zA-Z0-9+\-.]*://", url) and _looks_like_host(url):
-        url = "http://" + url
+    original = _strip_edge_punctuation(str(url))
+    original = re.sub(r"[\u200b-\u200f\uFEFF]", "", original).strip()
+    if not original:
+        return ""
+
+    parseable = _coerce_parseable_url(original)
 
     try:
-        split = urlsplit(url)
+        split = urlsplit(parseable)
     except Exception as exc:
-        logger.debug("urlsplit failed for %s: %s", url, exc)
-        return url
+        logger.debug("urlsplit failed for %s: %s", parseable, exc)
+        return _safe_lower(original)
 
     scheme = (split.scheme or "http").lower()
     netloc = split.netloc
-    path = split.path
-    query = split.query
+    path = split.path or ""
+    query = split.query or ""
+    fragment = ""  # never keep fragments for analysis evidence
 
-    if not netloc and path and _looks_like_host(path):
-        tmp = urlsplit("http://" + url)
-        scheme, netloc, path, query = tmp.scheme, tmp.netloc, tmp.path, tmp.query
+    # If parsing produced an empty netloc but path looks host-like, repair it.
+    if not netloc and path and _safe_host_from_url_like(path):
+        tmp = urlsplit("http://" + path)
+        scheme, netloc, path, query = (
+            tmp.scheme.lower(),
+            tmp.netloc,
+            tmp.path,
+            tmp.query,
+        )
 
-    if ":" in netloc:
-        host, port = netloc.rsplit(":", 1)
-        try:
-            pnum = int(port)
-            if (scheme == "http" and pnum == 80) or (scheme == "https" and pnum == 443):
-                netloc = host
-        except Exception:
-            pass
-
+    # Normalize credentials + host separately if present.
     if "@" in netloc:
         creds, hostpart = netloc.rsplit("@", 1)
-        netloc = f"{creds}@{_decode_punycode_cached(hostpart.lower())}"
+        hostpart = _normalize_host_for_analysis(hostpart)
+        hostpart = _safe_decode_punycode(hostpart)
+        hostpart = _strip_default_port(scheme, hostpart)
+        netloc = f"{creds}@{hostpart}"
     else:
-        netloc = _decode_punycode_cached(netloc.lower())
+        hostpart = _normalize_host_for_analysis(netloc)
+        hostpart = _safe_decode_punycode(hostpart)
+        hostpart = _strip_default_port(scheme, hostpart)
+        netloc = hostpart
 
-    path = safe_percent_decode_component(path)
-    query = safe_percent_decode_component(query)
+    # Keep path/query stable, but decode only safe percent-encodings.
+    path = _safe_percent_decode_component(path)
+    query = _normalize_query_keep_order(query)
 
-    normalized = urlunsplit((scheme, netloc, path or "/", query or "", ""))
-    if normalized.endswith("/") and len(normalized) > len(f"{scheme}://{netloc}/"):
+    if not path:
+        path = "/"
+
+    normalized = urlunsplit((scheme, netloc, path, query, fragment))
+
+    # Remove a trailing slash only when it is not the root path and there is no query.
+    root_url = f"{scheme}://{netloc}/"
+    if normalized.endswith("/") and normalized != root_url and not query:
         normalized = normalized.rstrip("/")
+
     return normalized
+
+
+class _LinkAttributeExtractor(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.links: List[str] = []
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        for key in ("href", "src", "action", "poster", "data"):
+            val = attr_map.get(key, "").strip()
+            if not val:
+                continue
+            if val.startswith(("javascript:", "mailto:", "tel:", "cid:", "data:")):
+                continue
+            if val.startswith("//"):
+                val = "http:" + val
+            self.links.append(val)
 
 
 def extract_links_from_text(text: str) -> List[str]:
     if not text:
         return []
+
     raw_links = [m.group(0) for m in URL_REGEX.finditer(text)]
     out: List[str] = []
     seen: Set[str] = set()
+
     for link in raw_links:
         try:
             norm = normalize_url(link)
         except Exception as exc:
             logger.debug("normalize_url failed for %s: %s", link, exc)
-            norm = link
+            norm = _safe_lower(link)
+
         if norm and norm not in seen:
             seen.add(norm)
             out.append(norm)
+
     return out
 
 
 def extract_links_from_html(html_text: str) -> List[str]:
     if not html_text:
         return []
-    links: List[str] = []
+
+    parser = _LinkAttributeExtractor()
+    try:
+        parser.feed(html_text)
+    except Exception as exc:
+        logger.debug("HTML parsing failed; falling back to regex extraction: %s", exc)
+
+    links = parser.links[:]
+
+    # Fallback: catch direct raw URLs in HTML text too.
     links.extend(HREF_RE.findall(html_text))
     for src in SRC_RE.findall(html_text):
-        if src.startswith(("http://", "https://")):
+        if src.startswith(("http://", "https://", "//")):
             links.append(src)
+
     return extract_links_from_text(" ".join(links))
 
 
@@ -783,17 +1075,24 @@ def flag_suspicious_links(
 
 
 def has_suspicious_tld(domain_or_url: str) -> bool:
-    domain = get_domain(domain_or_url)
+    domain = _normalize_host_for_analysis(get_domain(domain_or_url))
     if not domain:
         return False
+
     parts = get_domain_parts(domain)
-    tld = f".{parts.get('tld')}" if parts.get("tld") else ""
-    return bool(tld and tld in SUSPICIOUS_TLDS)
+    tld = parts.get("tld")
+    if not tld:
+        return False
+
+    tld = str(tld).lower().lstrip(".")
+    return f".{tld}" in SUSPICIOUS_TLDS or tld in {
+        x.lstrip(".") for x in SUSPICIOUS_TLDS
+    }
 
 
 def is_blacklisted_domain(domain_or_url: str) -> bool:
-    domain = get_domain(domain_or_url)
-    return domain in KNOWN_BLACKLIST
+    domain = _normalize_host_for_analysis(get_domain(domain_or_url))
+    return bool(domain and domain in KNOWN_BLACKLIST)
 
 
 # ---------------------------------------------------------------------
@@ -802,21 +1101,58 @@ def is_blacklisted_domain(domain_or_url: str) -> bool:
 def analyze_url_features(url: str, brand: Optional[str] = None) -> Dict[str, Any]:
     raw = url or ""
     normalized = normalize_url(raw) if raw else ""
-    parsed = urlsplit(normalized) if normalized else urlsplit(raw)
-    host = parsed.hostname or _host_from_url_like(raw)
-    host_norm = _normalize_domain_name(host) or _safe_lower(host)
-    host_parts = get_domain_parts(host_norm)
+
+    parsed = (
+        urlsplit(normalized) if normalized else urlsplit(_coerce_parseable_url(raw))
+    )
+    raw_host = parsed.hostname or _safe_host_from_url_like(raw)
+    host = _normalize_host_for_analysis(raw_host)
+
+    # Keep analysis-friendly variants separate from the evidence URL.
+    unicode_host = _safe_decode_punycode(host)
+    substituted_host = _safe_replace_lookalikes(host)
+
+    host_parts = get_domain_parts(host)
     path = parsed.path or ""
     query = parsed.query or ""
-    labels = [lbl for lbl in (host_norm or "").split(".") if lbl]
+    labels = [lbl for lbl in host.split(".") if lbl]
 
-    similarity = compute_brand_similarity_score(host_norm, brand) if brand else None
+    decoded_path = _safe_percent_decode_component(path)
+    decoded_query = _safe_percent_decode_component(query)
+    decoded_full = f"{decoded_path} {decoded_query}".lower()
+
+    similarity = (
+        compute_brand_similarity_score(unicode_host or host, brand) if brand else None
+    )
+
+    has_punycode = host.startswith("xn--") or ".xn--" in host
+    has_non_ascii = any(ord(ch) > 127 for ch in raw_host or "")
+    has_ascii_letters = any(ord(ch) < 128 and ch.isalpha() for ch in raw_host or "")
+    mixed_scripts = bool(has_non_ascii and has_ascii_letters)
+
+    # Stronger and less noisy than "any digit means suspicious".
+    leet_pattern = bool(re.search(r"[a-z][01357][a-z]", substituted_host))
+    digit_substitution = bool(re.search(r"[a-z].*[01357].*[a-z]", substituted_host))
+
+    auth_keywords_in_path = bool(
+        re.search(
+            r"\b(login|signin|sign-in|verify|confirm|update|reset|password|auth|account|security)\b",
+            decoded_path,
+        )
+    )
+    auth_keywords_in_query = bool(
+        re.search(
+            r"\b(login|signin|sign-in|verify|confirm|update|reset|password|auth|account|security)\b",
+            decoded_query,
+        )
+    )
 
     return {
         "raw": raw,
         "normalized": normalized,
         "scheme": parsed.scheme.lower() if parsed.scheme else "",
-        "host": host_norm,
+        "host": host,  # stable analysis host
+        "unicode_host": unicode_host,  # display/comparison only
         "root_domain": host_parts.get("root"),
         "subdomain": host_parts.get("subdomain"),
         "tld": host_parts.get("tld"),
@@ -826,7 +1162,7 @@ def analyze_url_features(url: str, brand: Optional[str] = None) -> Dict[str, Any
             else len(str(host_parts["subdomain"]).split("."))
         ),
         "url_length": len(raw),
-        "host_length": len(host_norm or ""),
+        "host_length": len(host or ""),
         "path_length": len(path),
         "query_length": len(query),
         "label_count": len(labels),
@@ -837,9 +1173,16 @@ def analyze_url_features(url: str, brand: Optional[str] = None) -> Dict[str, Any
         "invalid_percent_encoding": has_invalid_percent_encoding(raw),
         "has_https": parsed.scheme.lower() == "https",
         "has_http": parsed.scheme.lower() == "http",
-        "has_ip_host": is_ip_url(normalized),
-        "is_shortener": is_shortener(normalized),
+        "has_ip_host": is_ip_url(normalized or raw),
+        "is_shortener": is_shortener(normalized or raw),
         "brand_similarity": similarity,
+        "punycode_detected": has_punycode,
+        "mixed_scripts": mixed_scripts,
+        "lookalike_substitution": bool(has_punycode or mixed_scripts or leet_pattern),
+        "digit_substitution": digit_substitution,
+        "auth_keywords_in_path": auth_keywords_in_path,
+        "auth_keywords_in_query": auth_keywords_in_query,
+        "looks_like_login_flow": auth_keywords_in_path or auth_keywords_in_query,
     }
 
 
@@ -849,49 +1192,50 @@ def analyze_url_features(url: str, brand: Optional[str] = None) -> Dict[str, Any
 def detect_mixed_scripts(s: str, ignore_ascii_digits: bool = True) -> Dict[str, Any]:
     if not s:
         return {"scripts": set(), "mixed": False}
+
     scripts: Set[str] = set()
     mixed_found = False
+
     for lbl in s.split("."):
         if not lbl:
             continue
         has_ascii = any(ord(c) < 128 for c in lbl)
         has_nonascii = any(ord(c) >= 128 for c in lbl)
+
         for ch in lbl:
             if ignore_ascii_digits and ch.isascii() and (ch.isdigit() or ch in "-._"):
                 continue
             sc = _script_category(ch)
             if sc:
                 scripts.add(sc)
+
         if has_ascii and has_nonascii:
             mixed_found = True
+
     return {"scripts": scripts, "mixed": mixed_found}
 
 
 def compute_brand_similarity_score(
     domain: Optional[str], brand: Optional[str]
 ) -> Dict[str, Any]:
-    domain_norm = _normalize_domain_name(domain or "")
-    brand_norm = _normalize_domain_name(brand or "")
+    domain_norm = _normalize_host_for_analysis(domain or "")
+    brand_norm = _normalize_host_for_analysis(brand or "")
     if not domain_norm or not brand_norm:
         return {"score": 0, "method": None, "matched": False}
 
     candidates = [
         domain_norm,
         domain_norm.replace(".", ""),
-        _replace_lookalikes_cached(domain_norm),
+        _safe_replace_lookalikes(domain_norm),
+        _safe_decode_punycode(domain_norm),
     ]
-    pun = _try_decode_punycode(domain_norm)
-    if pun and pun not in candidates:
-        candidates.append(pun)
-        candidates.append(pun.replace(".", ""))
+    candidates = [c for c in dict.fromkeys(candidates) if c]
 
     brand_cands = _brand_candidates(brand_norm)
     best = 0.0
     best_method = "ratio"
 
     for c in candidates:
-        if not c:
-            continue
         for b in brand_cands:
             if not b:
                 continue
@@ -920,7 +1264,7 @@ def detect_homograph(domain: str, brand: Optional[str]) -> Dict[str, Any]:
     if not domain:
         return res
 
-    norm = _normalize_domain_name(domain)
+    norm = _normalize_host_for_analysis(domain)
     res["normalized"] = norm
     if not norm:
         return res
@@ -928,17 +1272,18 @@ def detect_homograph(domain: str, brand: Optional[str]) -> Dict[str, Any]:
     ms = detect_mixed_scripts(norm)
     res["mixed_scripts"] = bool(ms.get("mixed"))
 
-    pun = _try_decode_punycode(norm)
+    pun = _safe_decode_punycode(norm)
     if pun and pun != norm:
         res["puny_decoded"] = pun
 
-    substituted = _replace_lookalikes_cached(norm)
+    substituted = _safe_replace_lookalikes(norm)
     res["lookalike_substitution"] = substituted
 
     if brand:
-        brand_norm = _normalize_domain_name(brand) or _safe_lower(brand)
+        brand_norm = _normalize_host_for_analysis(brand) or _safe_lower(brand)
         sim = compute_brand_similarity_score(norm, brand_norm)
         res["brand_similarity"] = sim
+
         if sim.get("matched"):
             res["matches_brand"] = True
         if pun and (brand_norm in pun or brand_norm in pun.replace(".", "")):
@@ -947,11 +1292,12 @@ def detect_homograph(domain: str, brand: Optional[str]) -> Dict[str, Any]:
             res["matches_brand"] = True
         if brand_norm in norm or brand_norm in norm.replace(".", ""):
             res["matches_brand"] = True
+
     return res
 
 
 def _detect_homograph_sender_domain(norm_from: str) -> Optional[Tuple[str, str]]:
-    substituted = _replace_lookalikes_cached(norm_from)
+    substituted = _safe_replace_lookalikes(norm_from)
     for brand in KNOWN_BRANDS.keys():
         if brand in substituted and brand not in norm_from:
             return brand, "known_brands"
@@ -969,43 +1315,49 @@ def get_brand_for_domain_cached(domain: Optional[str]) -> Optional[str]:
 def _get_brand_for_domain(domain: Optional[str]) -> Optional[str]:
     if not domain:
         return None
-    domain = _normalize_domain_name(domain)
+
+    domain = _normalize_host_for_analysis(domain)
     if not domain:
         return None
 
+    # Exact root / subdomain matches first.
     for brand, brand_domain in KNOWN_BRANDS.items():
-        if domain == brand_domain or domain.endswith("." + brand_domain):
+        bd = _normalize_host_for_analysis(brand_domain)
+        if domain == bd or domain.endswith("." + bd):
             return brand
 
+    # Allow token-based matching only as a secondary signal.
     for brand, brand_domain in KNOWN_BRANDS.items():
-        if brand in domain and domain != brand_domain:
+        bd = _normalize_host_for_analysis(brand_domain)
+        if _brand_token_matches(domain, brand) and domain != bd:
             return brand
 
-    decoded = _try_decode_punycode(domain)
+    decoded = _safe_decode_punycode(domain)
     if decoded and decoded != domain:
         for brand in KNOWN_BRANDS.keys():
-            if brand in decoded:
+            if _brand_token_matches(decoded, brand):
                 return brand
-        substituted = _replace_lookalikes_cached(decoded)
+        substituted = _safe_replace_lookalikes(decoded)
         for brand in KNOWN_BRANDS.keys():
-            if brand in substituted:
+            if _brand_token_matches(substituted, brand):
                 return brand
 
-    substituted = _replace_lookalikes_cached(domain)
+    substituted = _safe_replace_lookalikes(domain)
     for brand in KNOWN_BRANDS.keys():
-        if brand in substituted:
+        if _brand_token_matches(substituted, brand):
             return brand
 
     digits_to_letters = domain.translate(
         str.maketrans({"0": "o", "1": "i", "3": "e", "5": "s", "7": "t"})
     )
     for brand in KNOWN_BRANDS.keys():
-        if brand in digits_to_letters:
+        if _brand_token_matches(digits_to_letters, brand):
             return brand
 
     for brand in BRAND_DICTIONARY:
-        if brand in domain:
+        if _brand_token_matches(domain, brand):
             return brand
+
     return None
 
 
@@ -1112,7 +1464,7 @@ def _worst_result(results: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
 
 
 def compute_auth_technical_score(parsed_auth: Dict[str, Any]) -> Dict[str, Any]:
-    breakdown = {"spf": None, "dkim": None, "dmarc": None}
+    breakdown: Dict[str, Optional[Dict[str, Any]]] = {"spf": None, "dkim": None, "dmarc": None}
     score = 0
     fail_count = 0
     missing_count = 0
@@ -1625,7 +1977,9 @@ def parse_attachments_from_raw(raw_email: bytes) -> List[Dict[str, Any]]:
                 continue
 
             try:
-                payload = part.get_payload(decode=True) or b""
+                payload = part.get_payload(decode=True)
+                if not isinstance(payload, bytes):
+                    payload = b""
             except Exception:
                 try:
                     raw_payload = part.get_payload()
@@ -1647,7 +2001,7 @@ def parse_attachments_from_raw(raw_email: bytes) -> List[Dict[str, Any]]:
             )
             qr_payloads: List[str] = []
 
-            if content_type.startswith("image/") or ext in {
+            if (payload and content_type.startswith("image/")) or ext in {
                 "png",
                 "jpg",
                 "jpeg",
@@ -1774,16 +2128,27 @@ def check_header_spoof(
 # ---------------------------------------------------------------------
 # Suspicious domain analysis
 # ---------------------------------------------------------------------
+def _brand_token_matches(domain: str, brand: str) -> bool:
+    brand = _safe_lower(brand)
+    if not domain or not brand:
+        return False
+    if domain == brand:
+        return True
+    if len(brand) < 3:
+        return False
+    return re.search(rf"(^|[.-]){re.escape(brand)}([.-]|$)", domain) is not None
+
+
 def _count_brand_hits_in_domain(domain: str) -> int:
     if not domain:
         return 0
     domain = _normalize_domain_name(domain) or domain
     count = 0
     for brand in KNOWN_BRANDS.keys():
-        if brand in domain:
+        if _brand_token_matches(domain, brand):
             count += 1
     for brand in BRAND_DICTIONARY:
-        if brand in domain:
+        if _brand_token_matches(domain, brand):
             count += 1
     return count
 
@@ -1795,6 +2160,7 @@ def detect_suspicious_domain(
     domain_norm = _normalize_domain_name(domain)
     reasons: List[str] = []
     tags: List[str] = []
+    strong_signal = False
 
     if not domain_norm:
         return {"domain": domain, "is_suspicious": False, "reasons": [], "tags": []}
@@ -1849,15 +2215,18 @@ def detect_suspicious_domain(
     if has_invalid_percent_encoding(url):
         reasons.append("obfuscated_url")
         tags.append("obfuscated")
+        strong_signal = True
 
     if any(lbl.startswith("xn--") for lbl in domain_norm.split(".")):
         reasons.append("punycode_detected")
         tags.append("punycode")
+        strong_signal = True
     else:
         pun_decoded = _try_decode_punycode(domain_norm)
         if pun_decoded and pun_decoded != domain_norm:
             reasons.append("punycode_detected")
             tags.append("punycode")
+            strong_signal = True
 
     parts = get_domain_parts(domain_norm)
     tld = f".{parts.get('tld')}" if parts.get("tld") else ""
@@ -1869,6 +2238,7 @@ def detect_suspicious_domain(
         if kw and kw in domain_norm and not is_domain_whitelisted(domain_norm):
             reasons.append("suspicious_keyword")
             tags.append(kw)
+            strong_signal = True
             break
 
     dash_count = domain_norm.count("-")
@@ -1880,11 +2250,9 @@ def detect_suspicious_domain(
     if brand_hits >= 2:
         reasons.append("brand_stuffing")
         tags.append("brand_stuffing")
+        strong_signal = True
 
     link_brand = get_brand_for_domain(domain_norm)
-    if not sender_brand:
-        sender_brand = link_brand
-
     trusted = is_domain_whitelisted(domain_norm)
 
     if sender_brand:
@@ -1893,12 +2261,15 @@ def detect_suspicious_domain(
             if homog.get("mixed_scripts"):
                 reasons.append("mixed_scripts")
                 tags.append("homograph")
+                strong_signal = True
             if homog.get("puny_decoded") and homog.get("matches_brand"):
                 reasons.append("punycode_matches_brand")
                 tags.append("punycode")
+                strong_signal = True
             if homog.get("lookalike_substitution") and homog.get("matches_brand"):
                 reasons.append("lookalike_matches_brand")
                 tags.append("lookalike")
+                strong_signal = True
         except Exception as exc:
             logger.debug(
                 "detect_homograph error for %s vs %s: %s",
@@ -1907,52 +2278,44 @@ def detect_suspicious_domain(
                 exc,
             )
 
-    if link_brand and KNOWN_BRANDS.get(link_brand):
-        canonical = KNOWN_BRANDS.get(link_brand)
-        if canonical and not (
-            domain_norm == canonical or domain_norm.endswith("." + canonical)
-        ):
-            substituted = _replace_lookalikes_cached(domain_norm)
-            if link_brand in substituted and link_brand not in domain_norm:
-                reasons.append("homograph_brand")
-                tags.append("homograph")
-            reasons.append("link_brand_mismatch")
-            tags.append("brand_mismatch")
-
-    if not trusted:
-        for brand in KNOWN_BRANDS.keys():
-            if brand in domain_norm and KNOWN_BRANDS.get(brand) != domain_norm:
-                reasons.append("brand_appears_in_domain")
-                tags.append("brand_appears")
-
-    if sender_brand:
         canonical = KNOWN_BRANDS.get(sender_brand)
         if canonical and not (
             domain_norm == canonical or domain_norm.endswith("." + canonical)
         ):
             substituted = _replace_lookalikes_cached(domain_norm)
-            if sender_brand in substituted and sender_brand not in domain_norm:
-                reasons.append("homograph")
-                tags.append("homograph")
             digits_to_letters = domain_norm.translate(
                 str.maketrans({"0": "o", "1": "i", "3": "e", "5": "s", "7": "t"})
             )
+            if sender_brand in substituted and sender_brand not in domain_norm:
+                reasons.append("homograph")
+                tags.append("homograph")
+                strong_signal = True
             if sender_brand in digits_to_letters and sender_brand not in domain_norm:
                 reasons.append("digit_substitution")
                 tags.append("digit_substitution")
+                strong_signal = True
             if sender_brand in domain_norm:
                 reasons.append("impersonation")
                 tags.append("impersonation")
+                strong_signal = True
             if dash_count >= 1 and sender_brand in domain_norm:
                 reasons.append("brand_dash_impostor")
                 tags.append("brand_impostor")
+                strong_signal = True
 
-    if trusted and not reasons:
+    if not trusted and link_brand:
+        for brand in KNOWN_BRANDS.keys():
+            if brand in domain_norm and KNOWN_BRANDS.get(brand) != domain_norm:
+                reasons.append("brand_appears_in_domain")
+                tags.append("brand_appears")
+                break
+
+    if trusted and not strong_signal:
         return {
             "domain": domain_norm,
             "is_suspicious": False,
-            "reasons": [],
-            "tags": [],
+            "reasons": unique_list(reasons),
+            "tags": unique_list(tags),
             "brand": link_brand,
             "domain_parts": get_domain_parts(domain_norm),
             "features": analyze_url_features(url, sender_brand),
@@ -1960,7 +2323,7 @@ def detect_suspicious_domain(
 
     return {
         "domain": domain_norm,
-        "is_suspicious": len(reasons) > 0,
+        "is_suspicious": strong_signal,
         "reasons": unique_list(reasons),
         "tags": unique_list(tags),
         "brand": link_brand,
@@ -2018,72 +2381,8 @@ def check_domain_consistency(
             )
             continue
 
-        if (
-            sender_brand
-            and link_brand
-            and sender_brand != link_brand
-            and not is_domain_whitelisted(link_domain)
-        ):
-            mismatches.append(
-                {"link": link, "domain": link_domain, "reason": "brand_mismatch"}
-            )
-            suspicious_links_details.append(
-                {
-                    "url": link,
-                    "domain": link_domain,
-                    "tags": ["brand_mismatch"],
-                    "reasons": ["brand_mismatch"],
-                }
-            )
-            continue
-
-        if sender_brand and not link_brand:
-            if is_shortener(link) or is_ip_url(link):
-                mismatches.append(
-                    {"link": link, "domain": link_domain, "reason": "impersonation"}
-                )
-                suspicious_links_details.append(
-                    {
-                        "url": link,
-                        "domain": link_domain,
-                        "tags": ["impersonation"],
-                        "reasons": ["impersonation"],
-                    }
-                )
-                continue
-            elif sender_domain and not (
-                link_domain == sender_domain
-                or link_domain.endswith("." + sender_domain)
-            ):
-                mismatches.append(
-                    {"link": link, "domain": link_domain, "reason": "suspicious_domain"}
-                )
-                suspicious_links_details.append(
-                    {
-                        "url": link,
-                        "domain": link_domain,
-                        "tags": ["suspicious_domain"],
-                        "reasons": ["suspicious_domain"],
-                    }
-                )
-                continue
-
-        if (
-            link_brand
-            and sender_brand is None
-            and not is_domain_whitelisted(link_domain)
-        ):
-            mismatches.append(
-                {"link": link, "domain": link_domain, "reason": "impersonation"}
-            )
-            suspicious_links_details.append(
-                {
-                    "url": link,
-                    "domain": link_domain,
-                    "tags": ["impersonation"],
-                    "reasons": ["impersonation"],
-                }
-            )
+        # Conservative: brand differences alone are not treated as a mismatch.
+        if sender_brand and link_brand and sender_brand == link_brand:
             continue
 
     return {

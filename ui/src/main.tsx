@@ -9,9 +9,7 @@ if (!rootElement) {
   throw new Error("Root element with id 'root' not found in index.html");
 }
 
-const root = ReactDOM.createRoot(rootElement);
-
-root.render(
+ReactDOM.createRoot(rootElement).render(
   <React.StrictMode>
     <App />
   </React.StrictMode>,

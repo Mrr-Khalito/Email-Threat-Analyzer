@@ -1,84 +1,20 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import AnalysisSummary from "./components/AnalysisSummary";
+import DashboardHeader from "./components/DashboardHeader";
 import EmailInput from "./components/EmailInput";
-import ScoreDisplay from "./components/ScoreDisplay";
+import History from "./components/History";
 import Recommendations from "./components/Recommendations";
+import Settings from "./components/Settings";
+import SignalsPanel from "./components/SignalsPanel";
+import Sidebar from "./components/Sidebar";
 import SuspiciousLinks from "./components/SuspiciousLinks";
-import ThemeToggle from "./components/ThemeToggle";
+import { EmptyState, LoadingState } from "./components/ui";
+import {
+  AppProvider,
+  type AnalysisResult,
+  useAppContext,
+} from "./context/AppContext";
 import { ThemeProvider } from "./context/ThemeContext";
-
-type RiskLabel = "Safe" | "Low" | "Medium" | "High" | "Critical";
-
-type AnalysisLink = {
-  url: string;
-  domain?: string | null;
-  tags?: string[];
-  reasons?: string[];
-  risk_score?: number;
-};
-
-type EmailMessage = {
-  subject?: string | null;
-  from?: string | null;
-  reply_to?: string | null;
-  message_id?: string | null;
-  date?: string | null;
-};
-
-type Verdict = {
-  label: RiskLabel;
-  score: number;
-  summary?: string;
-};
-
-type Scores = {
-  overall: number;
-  components: {
-    technical: number;
-    linguistic: number;
-    social_engineering: number;
-    domain: number;
-    ai: number;
-  };
-  weights?: {
-    rules: number;
-    ai: number;
-  };
-};
-
-type Signals = {
-  suspicious_links: AnalysisLink[];
-  matched_phrases: string[];
-  suspicious_words: string[];
-  header_spoofing: {
-    is_spoofed?: boolean;
-    sender_domain?: string | null;
-    reply_to_domain?: string | null;
-    flags?: string[];
-    reasons?: string[];
-  };
-  content_analysis: {
-    plain_text_length?: number;
-    html_visible_text_length?: number;
-    hidden_html_detected?: boolean;
-    quishing_risk?: boolean;
-    plain_mentions_qr?: boolean;
-    html_mentions_qr?: boolean;
-    hidden_mentions_qr?: boolean;
-    inline_image_count?: number;
-    quishing_hints?: string[];
-  };
-};
-
-export type AnalysisResult = {
-  analysis_id: string;
-  analyzed_at: string;
-  message: EmailMessage;
-  verdict: Verdict;
-  scores: Scores;
-  signals: Signals;
-  recommendations: string[];
-  debug?: Record<string, unknown>;
-};
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 
@@ -141,7 +77,7 @@ function toNumber(value: unknown, fallback = 0): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
-function toLinkArray(value: unknown): AnalysisLink[] {
+function toLinkArray(value: unknown) {
   if (!Array.isArray(value)) return [];
 
   return value
@@ -163,15 +99,9 @@ function toLinkArray(value: unknown): AnalysisLink[] {
     .filter((item) => Boolean(item.url));
 }
 
-function normalizeRiskLabel(value: unknown, score: number): RiskLabel {
+function normalizeRiskLabel(value: unknown, score: number): string {
   const label = String(value ?? "");
-  if (
-    label === "Safe" ||
-    label === "Low" ||
-    label === "Medium" ||
-    label === "High" ||
-    label === "Critical"
-  ) {
+  if (["Safe", "Low", "Medium", "High", "Critical"].includes(label)) {
     return label;
   }
 
@@ -187,57 +117,48 @@ function normalizeResponse(data: unknown): AnalysisResult {
     string,
     unknown
   >;
-
   const scoresObj =
     obj.scores && typeof obj.scores === "object"
       ? (obj.scores as Record<string, unknown>)
       : undefined;
-
   const signalsObj =
     obj.signals && typeof obj.signals === "object"
       ? (obj.signals as Record<string, unknown>)
       : undefined;
-
   const verdictObj =
     obj.verdict && typeof obj.verdict === "object"
       ? (obj.verdict as Record<string, unknown>)
       : undefined;
-
-  const rawScore = toNumber(
-    verdictObj?.score ?? obj.risk_score ?? obj.score ?? scoresObj?.overall ?? 0,
-  );
-
-  const components =
-    scoresObj?.components && typeof scoresObj.components === "object"
-      ? (scoresObj.components as Record<string, unknown>)
-      : undefined;
-
   const messageObj =
     obj.message && typeof obj.message === "object"
       ? (obj.message as Record<string, unknown>)
       : undefined;
-
+  const components =
+    scoresObj?.components && typeof scoresObj.components === "object"
+      ? (scoresObj.components as Record<string, unknown>)
+      : undefined;
+  const rawScore = toNumber(
+    verdictObj?.score ?? obj.risk_score ?? obj.score ?? scoresObj?.overall ?? 0,
+  );
   const suspiciousLinks = toLinkArray(
     signalsObj?.suspicious_links ?? obj.suspicious_links ?? obj.link_risks,
   );
-
   const matchedPhrases = uniqueStrings(
     toStringArray(signalsObj?.matched_phrases ?? obj.matched_phrases),
   );
-
   const suspiciousWords = uniqueStrings(
     toStringArray(signalsObj?.suspicious_words ?? obj.suspicious_words),
   );
-
   const recommendations = uniqueStrings(
     toStringArray(obj.recommendations ?? obj.suggestions),
   );
 
-  const analyzedAt = String(obj.analyzed_at ?? new Date().toISOString());
-
   return {
-    analysis_id: String(obj.analysis_id ?? ""),
-    analyzed_at: analyzedAt,
+    analysis_id: String(
+      obj.analysis_id ??
+        `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+    ),
+    analyzed_at: String(obj.analyzed_at ?? new Date().toISOString()),
     message: {
       subject:
         messageObj?.subject == null ? null : String(messageObj.subject).trim(),
@@ -423,7 +344,6 @@ async function analyzeViaBackend(emailText: string): Promise<AnalysisResult> {
       throw new Error(detail);
     } catch (err) {
       lastError = err;
-      continue;
     }
   }
 
@@ -437,12 +357,18 @@ function buildDownloadFilename(timestamp: string): string {
   return `email_analysis_${safe}.json`;
 }
 
-function App() {
+function DashboardView() {
+  const { currentAnalysis, setCurrentAnalysis, addToHistory, settings } =
+    useAppContext();
   const [email, setEmail] = useState<string>("");
   const [loading, setLoading] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [result, setResult] = useState<AnalysisResult | null>(null);
-  const [resetLinksToggle, setResetLinksToggle] = useState(false);
+  const [result, setResult] = useState<AnalysisResult | null>(currentAnalysis);
+  const [linksResetKey, setLinksResetKey] = useState(0);
+
+  useEffect(() => {
+    setResult(currentAnalysis);
+  }, [currentAnalysis]);
 
   const links = useMemo(
     () =>
@@ -468,22 +394,26 @@ function App() {
     try {
       const data = await analyzeViaBackend(trimmed);
       setResult(data);
+      setCurrentAnalysis(data);
+      if (settings.autoSave) {
+        addToHistory(data);
+      }
     } catch (err) {
       const message =
         err instanceof Error ? err.message : "Failed to analyze email.";
-      console.error("Analysis failed:", err);
       setErrorMessage(message);
     } finally {
       setLoading(false);
     }
-  }, [email, loading]);
+  }, [email, loading, addToHistory, setCurrentAnalysis, settings.autoSave]);
 
   const onClear = useCallback(() => {
     setEmail("");
     setResult(null);
     setErrorMessage(null);
-    setResetLinksToggle((prev) => !prev);
-  }, []);
+    setLinksResetKey((prev) => prev + 1);
+    setCurrentAnalysis(null);
+  }, [setCurrentAnalysis]);
 
   const onFileLoaded = useCallback((text: string) => {
     setEmail(text);
@@ -500,81 +430,109 @@ function App() {
     a.href = url;
     a.download = buildDownloadFilename(result.analyzed_at);
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }, [result]);
 
   return (
-    <ThemeProvider>
-      <main className="app-container">
-        <header className="app-header">
-          <div>
-            <h1 className="app-title">Email Threat Analyzer</h1>
-          </div>
-          <ThemeToggle />
-        </header>
+    <div className="space-y-6">
+      <DashboardHeader
+        verdictLabel={result?.verdict.label}
+        riskScore={result?.verdict.score}
+      />
 
-        <section className="component-section">
-          <EmailInput
-            email={email}
-            setEmail={setEmail}
-            loading={loading}
-            onAnalyze={onAnalyze}
-            onClear={onClear}
-            onFileLoaded={onFileLoaded}
-            onDownload={onDownload}
+      <EmailInput
+        email={email}
+        setEmail={setEmail}
+        loading={loading}
+        onAnalyze={onAnalyze}
+        onClear={onClear}
+        onFileLoaded={onFileLoaded}
+        onDownload={onDownload}
+        hasResult={Boolean(result)}
+      />
+
+      {loading ? (
+        <LoadingState label="Analyzing email against the backend" />
+      ) : null}
+
+      {errorMessage ? (
+        <div
+          className="rounded-2xl border border-red-500/20 bg-red-500/10 px-4 py-3 text-sm leading-6 text-red-200"
+          role="alert"
+          aria-live="polite"
+        >
+          {errorMessage}
+        </div>
+      ) : null}
+
+      {result ? (
+        <div className="grid gap-6 xl:grid-cols-2">
+          <AnalysisSummary
+            score={result.verdict.score ?? null}
+            label={result.verdict.label}
+            confidence={null}
+            technical={result.scores.components.technical ?? 0}
+            linguistic={result.scores.components.linguistic ?? 0}
+            social={result.scores.components.social_engineering ?? 0}
+            domain={result.scores.components.domain ?? 0}
+            aiScore={result.scores.components.ai ?? 0}
           />
-        </section>
 
-        {errorMessage && (
-          <section className="component-section" aria-live="polite">
-            <div className="analysis-error" role="alert">
-              {errorMessage}
+          <div className="space-y-6">
+            <SignalsPanel
+              headerSpoofing={result.signals.header_spoofing}
+              contentAnalysis={result.signals.content_analysis}
+              matchedPhrases={result.signals.matched_phrases}
+              suspiciousWords={result.signals.suspicious_words}
+            />
+          </div>
+
+          <div className="xl:col-span-2">
+            <SuspiciousLinks key={linksResetKey} links={links} />
+          </div>
+
+          {recommendations.length > 0 ? (
+            <div className="xl:col-span-2">
+              <Recommendations suggestions={recommendations} />
             </div>
-          </section>
-        )}
+          ) : null}
+        </div>
+      ) : (
+        <EmptyState
+          icon="📧"
+          title="Ready to analyze"
+          description="Upload an .eml file or paste full email content to begin threat analysis."
+        />
+      )}
+    </div>
+  );
+}
 
-        <section className="component-section">
-          <ScoreDisplay
-            score={result?.verdict.score ?? null}
-            technical={result?.scores.components.technical ?? 0}
-            linguistic={result?.scores.components.linguistic ?? 0}
-            social={result?.scores.components.social_engineering ?? 0}
-            domain={result?.scores.components.domain ?? 0}
-            aiScore={result?.scores.components.ai ?? 0}
-          />
-        </section>
+function AppContent() {
+  const { currentView } = useAppContext();
 
-        <section className="component-section">
-          <div className="recommendations-container">
-            <h3 className="recommendations-header">Analysis summary</h3>
-            {result ? (
-              <div className="recommendations-list">
-                <div className="recommendation-item">
-                  Message subject: {result.message.subject || "(none)"}
-                </div>
-                <div className="recommendation-item">
-                  Sender: {result.message.from || "(unknown)"}
-                </div>
-                <div className="recommendation-item">
-                  Reply-To: {result.message.reply_to || "(unknown)"}
-                </div>
-              </div>
-            ) : (
-              <div className="recommendation-text">
-                Analzye to see the summary
-              </div>
-            )}
+  return (
+    <div className="min-h-screen bg-slate-950 text-slate-100">
+      <div className="flex min-h-screen flex-col lg:flex-row">
+        <Sidebar />
+        <main className="flex-1 overflow-y-auto">
+          <div className="mx-auto w-full max-w-7xl px-4 py-4 sm:px-6 sm:py-6 lg:px-8 lg:py-8">
+            {currentView === "dashboard" ? <DashboardView /> : null}
+            {currentView === "history" ? <History /> : null}
+            {currentView === "settings" ? <Settings /> : null}
           </div>
-        </section>
+        </main>
+      </div>
+    </div>
+  );
+}
 
-        <section className="component-section">
-          <Recommendations suggestions={recommendations} />
-        </section>
-
-        <section className="component-section">
-          <SuspiciousLinks links={links} resetToggle={resetLinksToggle} />
-        </section>
-      </main>
+function App() {
+  return (
+    <ThemeProvider>
+      <AppProvider>
+        <AppContent />
+      </AppProvider>
     </ThemeProvider>
   );
 }

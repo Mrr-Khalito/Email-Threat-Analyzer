@@ -15,7 +15,7 @@ from app import utils as u
 logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).resolve().parent.parent / "data"
-DOMAIN_BLACKLIST_FILE = BASE_DIR / "domains.json"
+DOMAIN_BLACKLIST_FILE = BASE_DIR / "domain_reputation.json"
 
 
 def unique_list(items: Sequence[Any]) -> List[Any]:
