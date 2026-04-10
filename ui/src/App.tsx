@@ -434,7 +434,7 @@ function DashboardView() {
   }, [result]);
 
   return (
-    <div className="space-y-6">
+    <div className="view-stack">
       <DashboardHeader
         verdictLabel={result?.verdict.label}
         riskScore={result?.verdict.score}
@@ -457,7 +457,7 @@ function DashboardView() {
 
       {errorMessage ? (
         <div
-          className="rounded-2xl border border-red-500/20 bg-red-500/10 px-4 py-3 text-sm leading-6 text-red-200"
+          className="alert-danger"
           role="alert"
           aria-live="polite"
         >
@@ -466,7 +466,7 @@ function DashboardView() {
       ) : null}
 
       {result ? (
-        <div className="grid gap-6 xl:grid-cols-2">
+        <div className="dashboard-grid">
           <AnalysisSummary
             score={result.verdict.score ?? null}
             label={result.verdict.label}
@@ -478,24 +478,23 @@ function DashboardView() {
             aiScore={result.scores.components.ai ?? 0}
           />
 
-          <div className="space-y-6">
-            <SignalsPanel
-              headerSpoofing={result.signals.header_spoofing}
-              contentAnalysis={result.signals.content_analysis}
-              matchedPhrases={result.signals.matched_phrases}
-              suspiciousWords={result.signals.suspicious_words}
-            />
-          </div>
-
-          <div className="xl:col-span-2">
-            <SuspiciousLinks key={linksResetKey} links={links} />
-          </div>
+          <SignalsPanel
+            headerSpoofing={result.signals.header_spoofing}
+            contentAnalysis={result.signals.content_analysis}
+            matchedPhrases={result.signals.matched_phrases}
+            suspiciousWords={result.signals.suspicious_words}
+          />
 
           {recommendations.length > 0 ? (
-            <div className="xl:col-span-2">
+            <div className="full-span">
               <Recommendations suggestions={recommendations} />
             </div>
           ) : null}
+
+          <div className="full-span">
+            <SuspiciousLinks key={linksResetKey} links={links} />
+          </div>
+
         </div>
       ) : (
         <EmptyState
@@ -512,11 +511,11 @@ function AppContent() {
   const { currentView } = useAppContext();
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100">
-      <div className="flex min-h-screen flex-col lg:flex-row">
+    <div className="app-shell">
+      <div className="app-layout">
         <Sidebar />
-        <main className="flex-1 overflow-y-auto">
-          <div className="mx-auto w-full max-w-7xl px-4 py-4 sm:px-6 sm:py-6 lg:px-8 lg:py-8">
+        <main className="app-main">
+          <div className="app-content">
             {currentView === "dashboard" ? <DashboardView /> : null}
             {currentView === "history" ? <History /> : null}
             {currentView === "settings" ? <Settings /> : null}

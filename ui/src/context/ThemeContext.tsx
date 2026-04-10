@@ -20,7 +20,10 @@ const ThemeContext = createContext<ThemeContextValue | undefined>(undefined);
 
 function applyThemeClass(theme: Theme) {
   if (typeof document === "undefined") return;
-  document.documentElement.classList.toggle("dark", theme === "dark");
+  const root = document.documentElement;
+  root.classList.toggle("dark", theme === "dark");
+  root.setAttribute("data-theme", theme);
+  root.style.colorScheme = theme;
 }
 
 function readStoredTheme(): Theme | null {

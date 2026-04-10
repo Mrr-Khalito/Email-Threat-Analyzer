@@ -19,21 +19,21 @@ const Sidebar: React.FC<Props> = ({ collapsed = false }) => {
   return (
     <aside
       className={cx(
-        "sticky top-0 z-30 flex w-full shrink-0 flex-col border-b border-slate-800 bg-slate-950/90 backdrop-blur-xl lg:h-screen lg:w-80 lg:border-b-0 lg:border-r",
+        "app-sidebar flex flex-col lg:h-screen",
         collapsed ? "lg:w-24" : "lg:w-80",
       )}
     >
       <div className="flex items-center justify-between gap-4 px-4 py-4 sm:px-6 lg:items-start lg:justify-start lg:gap-5 lg:px-6 lg:py-6">
         <div className="flex min-w-0 items-center gap-3">
-          <div className="grid h-11 w-11 place-items-center rounded-2xl border border-cyan-500/20 bg-cyan-500/10 text-cyan-300 shadow-lg shadow-cyan-500/10">
+          <div className="grid h-11 w-11 place-items-center rounded-2xl border border-[hsl(var(--line))] bg-[color-mix(in_srgb,hsl(var(--primary))_16%,transparent)] text-[hsl(var(--primary))]">
             <span className="text-lg font-bold">ETA</span>
           </div>
           {!collapsed ? (
             <div className="min-w-0">
-              <div className="text-sm font-semibold uppercase tracking-[0.22em] text-slate-400">
+              <div className="kicker">
                 Email
               </div>
-              <div className="truncate text-lg font-semibold text-slate-50">
+              <div className="truncate text-lg font-semibold text-primary">
                 Threat Analyzer
               </div>
             </div>
@@ -51,13 +51,11 @@ const Sidebar: React.FC<Props> = ({ collapsed = false }) => {
             return (
               <Button
                 key={item.id}
-                variant={active ? "primary" : "ghost"}
+                variant="ghost"
                 onClick={() => setCurrentView(item.id)}
                 className={cx(
-                  "justify-start rounded-2xl border px-4 py-3 text-left lg:w-full",
-                  active
-                    ? "border-cyan-400/30 bg-cyan-400/15 text-cyan-100"
-                    : "border-transparent text-slate-300 hover:border-slate-700 hover:bg-slate-900 hover:text-slate-50",
+                  "sidebar-nav-btn justify-start px-4 py-3 text-left lg:w-full",
+                  active && "is-active",
                 )}
               >
                 <span className="text-base" aria-hidden="true">
@@ -70,12 +68,12 @@ const Sidebar: React.FC<Props> = ({ collapsed = false }) => {
         </div>
       </nav>
 
-      <div className="hidden items-center justify-between gap-3 border-t border-slate-800 px-4 py-4 lg:flex lg:px-6">
+      <div className="hidden items-center justify-between gap-3 border-t border-[hsl(var(--line))] px-4 py-4 lg:flex lg:px-6">
         <div className="space-y-1">
-          <p className="text-xs font-semibold uppercase tracking-[0.18em] text-slate-500">
+          <p className="kicker">
             Appearance
           </p>
-          <p className="text-sm text-slate-400">Theme preference</p>
+          <p className="text-sm text-secondary">Theme preference</p>
         </div>
         <ThemeToggle />
       </div>

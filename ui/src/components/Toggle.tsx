@@ -34,35 +34,27 @@ const Toggle: React.FC<Props> = ({
       }}
       disabled={disabled}
       className={cx(
-        "relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950",
-        checked
-          ? "border-cyan-500/40 bg-cyan-500"
-          : "border-slate-700 bg-slate-700 hover:bg-slate-600",
+        "toggle-switch",
+        checked && "is-on",
       )}
     >
-      <span
-        aria-hidden="true"
-        className={cx(
-          "inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform",
-          checked ? "translate-x-5" : "translate-x-1",
-        )}
-      />
+      <span aria-hidden="true" className="toggle-knob" />
     </button>
   );
 
   if (!label) return switchControl;
 
   return (
-    <div className="flex items-start justify-between gap-4 rounded-2xl border border-slate-800 bg-slate-900/70 p-4 transition hover:border-slate-700">
+    <div className="toggle-row">
       <div className="space-y-1">
         <label
           htmlFor={id}
-          className="cursor-pointer text-sm font-semibold text-slate-50"
+          className="cursor-pointer text-sm font-semibold text-primary"
         >
           {label}
         </label>
         {description ? (
-          <p id={contentId} className="text-sm leading-6 text-slate-400">
+          <p id={contentId} className="text-sm leading-6 text-secondary">
             {description}
           </p>
         ) : null}

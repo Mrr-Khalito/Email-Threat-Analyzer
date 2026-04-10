@@ -114,43 +114,36 @@ function LinkRow({
 }) {
   const parsed = parseUrl(item.url);
   const flagged = isFlaggedLink(item);
-  const tags = uniquePreserveOrder([
-    ...(item.tags || []),
-    ...(flagged ? ["flagged"] : []),
-  ]);
+  const riskScore =
+    typeof item.risk_score === "number" ? Math.round(item.risk_score) : null;
 
   return (
-    <div className="rounded-2xl border border-slate-800 bg-slate-950/50 p-4 transition hover:border-slate-700">
-      <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
-        <div className="min-w-0 flex-1 space-y-3">
+    <div className="link-row">
+      <div className="link-row-main">
+        <div className="min-w-0 space-y-3">
           <div className="flex flex-wrap items-center gap-2">
-            <Badge tone={flagged ? "warning" : "safe"}>
-              {flagged ? "flagged" : "safe"}
-            </Badge>
-            {typeof item.risk_score === "number" ? (
-              <Badge
-                tone={
-                  item.risk_score >= 60
+            <Badge
+              tone={
+                riskScore !== null
+                  ? riskScore >= 60
                     ? "critical"
-                    : item.risk_score >= 35
+                    : riskScore >= 35
                       ? "medium"
                       : "low"
-                }
-              >
-                {`${Math.round(item.risk_score)} risk`}
-              </Badge>
-            ) : null}
+                  : flagged
+                    ? "warning"
+                    : "safe"
+              }
+            >
+              {riskScore !== null ? `${riskScore}% risk` : flagged ? "flagged" : "safe"}
+            </Badge>
           </div>
 
           <a
             href={parsed?.href || item.url}
             target="_blank"
             rel="noreferrer noopener"
-            className={
-              flagged
-                ? "break-all font-medium text-red-300 underline decoration-red-400/40 underline-offset-4 hover:text-red-200"
-                : "break-all font-medium text-cyan-300 underline decoration-cyan-400/30 underline-offset-4 hover:text-cyan-200"
-            }
+            className="link-url"
             onClick={(e) => {
               e.preventDefault();
               onOpen();
@@ -158,43 +151,11 @@ function LinkRow({
           >
             {item.url}
           </a>
-
-          <div className="flex flex-wrap gap-2 text-sm text-slate-400">
-            {parsed?.hostname ? (
-              <span className="rounded-full border border-slate-800 bg-slate-900 px-3 py-1">
-                {parsed.hostname}
-              </span>
-            ) : null}
-            {item.domain ? (
-              <span className="rounded-full border border-slate-800 bg-slate-900 px-3 py-1">
-                {item.domain}
-              </span>
-            ) : null}
-          </div>
-
-          {tags.length > 0 ? (
-            <div className="flex flex-wrap gap-2">
-              {tags.slice(0, 5).map((tag) => (
-                <span
-                  key={tag}
-                  className="rounded-full border border-slate-800 bg-slate-900 px-3 py-1 text-xs font-medium uppercase tracking-[0.14em] text-slate-300"
-                >
-                  {tag}
-                </span>
-              ))}
-            </div>
-          ) : null}
-
-          {item.reasons?.length ? (
-            <p className="text-sm leading-6 text-slate-400">
-              {item.reasons.join(" · ")}
-            </p>
-          ) : null}
         </div>
 
-        <div className="flex shrink-0 flex-wrap gap-2 lg:justify-end">
-          <Button variant="secondary" onClick={onInspect}>
-            Inspect
+        <div className="link-actions sm:justify-end">
+          <Button variant="ghost" onClick={onInspect}>
+            Details
           </Button>
           <Button variant="secondary" onClick={onCopy}>
             Copy
@@ -331,12 +292,11 @@ export default function SuspiciousLinks({ links }: Props) {
       <CardHeader>
         <div className="flex items-center justify-between gap-3">
           <div>
-            <h3 className="text-base font-semibold text-slate-50 sm:text-lg">
+            <h3 className="panel-title sm:text-lg">
               Suspicious links
             </h3>
-            <p className="mt-1 text-sm text-slate-400">
-              Review URLs, tags, and risk markers before opening anything
-              externally.
+            <p className="panel-description">
+              Quick view of URL and risk score. Use Details for technical reasons.
             </p>
           </div>
           <Button variant="ghost" onClick={() => setListVisible((v) => !v)}>
@@ -347,7 +307,7 @@ export default function SuspiciousLinks({ links }: Props) {
 
       <CardBody className="space-y-4">
         {copyFeedback ? (
-          <div className="rounded-2xl border border-slate-800 bg-slate-950/60 px-4 py-3 text-sm text-slate-300">
+          <div className="feedback-banner">
             {copyFeedback}
           </div>
         ) : null}
@@ -381,23 +341,23 @@ export default function SuspiciousLinks({ links }: Props) {
 
       {isOpen ? (
         <div
-          className="fixed inset-0 z-50 grid place-items-center bg-slate-950/80 px-4 backdrop-blur-sm"
+          className="modal-overlay"
           onClick={closeModal}
         >
           <div
-            className="w-full max-w-2xl"
+            className="modal-shell"
             onClick={(e) => e.stopPropagation()}
           >
             <Card>
               <CardHeader>
                 <div className="flex items-center justify-between gap-3">
                   <div>
-                    <h3 className="text-lg font-semibold text-slate-50">
+                    <h3 className="text-lg font-semibold text-primary">
                       {modalMode === "inspect"
                         ? "Link details"
                         : "Confirm open"}
                     </h3>
-                    <p className="mt-1 text-sm text-slate-400">
+                    <p className="mt-1 text-sm text-secondary">
                       {selected?.domain || selected?.url}
                     </p>
                   </div>
@@ -411,20 +371,20 @@ export default function SuspiciousLinks({ links }: Props) {
                 </div>
               </CardHeader>
               <CardBody className="space-y-4">
-                <div className="break-all rounded-2xl border border-slate-800 bg-slate-950/50 p-4 text-sm leading-6 text-slate-300">
+                <div className="surface-muted break-all p-4 text-sm leading-6">
                   {selected?.url}
                 </div>
 
                 {selected?.reasons?.length ? (
                   <div className="space-y-2">
-                    <p className="text-xs font-semibold uppercase tracking-[0.18em] text-slate-500">
+                    <p className="kicker">
                       Reasons
                     </p>
-                    <ul className="space-y-2 text-sm text-slate-300">
+                    <ul className="space-y-2 text-sm text-secondary">
                       {selected.reasons.map((reason) => (
                         <li
                           key={reason}
-                          className="rounded-2xl border border-slate-800 bg-slate-950/50 px-3 py-2"
+                          className="surface-muted px-3 py-2"
                         >
                           {reason}
                         </li>
@@ -451,7 +411,7 @@ export default function SuspiciousLinks({ links }: Props) {
                 ) : null}
 
                 {modalMode === "confirm" ? (
-                  <div className="rounded-2xl border border-red-500/20 bg-red-500/10 p-4 text-sm text-red-200">
+                  <div className="surface-danger p-4 text-sm">
                     This URL is flagged as suspicious. Open it only if you trust
                     the destination.
                   </div>

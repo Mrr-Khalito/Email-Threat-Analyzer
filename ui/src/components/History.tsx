@@ -46,13 +46,13 @@ function HistoryCard({
 
   return (
     <Card className="overflow-hidden">
-      <CardHeader className="bg-slate-950/35">
+      <CardHeader>
         <div className="flex items-start justify-between gap-3">
           <div>
-            <p className="text-xs font-semibold uppercase tracking-[0.18em] text-slate-500">
+            <p className="kicker">
               Analyzed
             </p>
-            <p className="mt-1 text-sm text-slate-400">
+            <p className="mt-1 text-sm text-secondary">
               {formatDate(result.analyzed_at)}
             </p>
           </div>
@@ -62,21 +62,21 @@ function HistoryCard({
       <CardBody className="space-y-4">
         <div className="flex items-end justify-between gap-4">
           <div>
-            <p className="text-xs font-semibold uppercase tracking-[0.18em] text-slate-500">
+            <p className="kicker">
               Risk score
             </p>
             <p
               className={cx(
                 "mt-1 text-4xl font-black tracking-tight",
-                tone === "critical" && "text-red-200",
-                tone === "high" && "text-orange-200",
-                tone === "medium" && "text-amber-200",
-                tone === "low" && "text-cyan-200",
-                tone === "safe" && "text-emerald-200",
+                tone === "critical" && "text-[hsl(var(--danger))]",
+                tone === "high" && "text-[hsl(25_95%_58%)]",
+                tone === "medium" && "text-[hsl(var(--warning))]",
+                tone === "low" && "text-[hsl(var(--technical))]",
+                tone === "safe" && "text-[hsl(var(--safe))]",
               )}
             >
               {result.verdict.score}
-              <span className="ml-1 text-base font-semibold text-slate-500">
+              <span className="ml-1 text-base font-semibold text-tertiary">
                 /100
               </span>
             </p>
@@ -85,27 +85,22 @@ function HistoryCard({
 
         <div className="space-y-3">
           <div>
-            <p className="text-xs font-semibold uppercase tracking-[0.18em] text-slate-500">
+            <p className="kicker">
               Subject
             </p>
             <p
-              className="mt-1 overflow-hidden text-sm text-slate-200"
-              style={{
-                display: "-webkit-box",
-                WebkitLineClamp: 2,
-                WebkitBoxOrient: "vertical",
-              }}
+              className="truncate-2 mt-1 text-sm text-primary"
               title={result.message.subject || ""}
             >
               {result.message.subject || "(no subject)"}
             </p>
           </div>
           <div>
-            <p className="text-xs font-semibold uppercase tracking-[0.18em] text-slate-500">
+            <p className="kicker">
               From
             </p>
             <p
-              className="mt-1 truncate font-mono text-sm text-slate-300"
+              className="font-mono-soft mt-1 truncate text-sm"
               title={result.message.from || ""}
             >
               {result.message.from || "(unknown)"}
@@ -150,7 +145,7 @@ const History: React.FC = () => {
   };
 
   return (
-    <div className="space-y-6">
+    <div className="view-stack">
       <SectionHeader
         title="Analysis history"
         description={`${items.length} ${items.length === 1 ? "analysis" : "analyses"} saved locally.`}
@@ -170,7 +165,7 @@ const History: React.FC = () => {
           description="Saved results appear here after you run analyses."
         />
       ) : (
-        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+        <div className="history-grid md:grid-cols-2">
           {items.map((result) => (
             <div key={result.analysis_id} className="relative">
               <HistoryCard
@@ -186,8 +181,8 @@ const History: React.FC = () => {
               />
 
               {deleteConfirm === result.analysis_id ? (
-                <div className="absolute inset-x-4 bottom-4 z-10 rounded-2xl border border-red-500/20 bg-slate-950 p-4 shadow-2xl shadow-black/40">
-                  <p className="text-sm font-medium text-red-200">
+                <div className="history-overlay">
+                  <p className="text-sm font-medium text-[hsl(var(--danger))]">
                     Delete this analysis?
                   </p>
                   <div className="mt-4 flex gap-2">
@@ -216,9 +211,8 @@ const History: React.FC = () => {
       {items.length > 0 ? (
         <div className="flex justify-end">
           <Button
-            variant="ghost"
+            variant="secondary"
             onClick={() => setClearConfirm(true)}
-            className="text-slate-300"
           >
             Manage history
           </Button>
@@ -226,13 +220,13 @@ const History: React.FC = () => {
       ) : null}
 
       {clearConfirm ? (
-        <div className="fixed inset-0 z-50 grid place-items-center bg-slate-950/70 px-4 backdrop-blur-sm">
+        <div className="modal-overlay">
           <Card className="w-full max-w-md">
             <CardHeader>
-              <h3 className="text-lg font-semibold text-slate-50">
+              <h3 className="text-lg font-semibold text-primary">
                 Clear all history?
               </h3>
-              <p className="mt-1 text-sm text-slate-400">
+              <p className="mt-1 text-sm text-secondary">
                 This permanently removes all saved analyses from this browser.
               </p>
             </CardHeader>

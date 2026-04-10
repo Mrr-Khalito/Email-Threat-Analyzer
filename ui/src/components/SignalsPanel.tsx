@@ -36,14 +36,14 @@ type Signal = {
 };
 
 const SignalItem: React.FC<{ signal: Signal }> = ({ signal }) => (
-  <div className="rounded-2xl border border-slate-800 bg-slate-950/50 p-4 transition hover:border-slate-700">
+  <div className="signal-row transition hover:border-[hsl(var(--line-strong))]">
     <div className="flex items-start gap-4">
-      <div className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl border border-slate-800 bg-slate-900 text-lg">
+      <div className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl border border-[hsl(var(--line))] bg-[hsl(var(--surface-2))] text-lg text-secondary">
         {signal.icon}
       </div>
       <div className="min-w-0 flex-1 space-y-2">
         <div className="flex flex-wrap items-center gap-2">
-          <h4 className="text-sm font-semibold text-slate-50">
+          <h4 className="text-sm font-semibold text-primary">
             {signal.title}
           </h4>
           <Badge
@@ -58,7 +58,7 @@ const SignalItem: React.FC<{ signal: Signal }> = ({ signal }) => (
             {signal.tone}
           </Badge>
         </div>
-        <p className="text-sm leading-6 text-slate-400">{signal.description}</p>
+        <p className="text-sm leading-6 text-secondary">{signal.description}</p>
         {signal.extra ? <div className="pt-1">{signal.extra}</div> : null}
       </div>
     </div>
@@ -157,10 +157,10 @@ const SignalsPanel: React.FC<Props> = ({
       <CardHeader>
         <div className="flex items-center justify-between gap-3">
           <div>
-            <h3 className="text-base font-semibold text-slate-50 sm:text-lg">
+            <h3 className="panel-title sm:text-lg">
               Detailed signals
             </h3>
-            <p className="mt-1 text-sm text-slate-400">
+            <p className="panel-description">
               High-signal indicators extracted from the email body and headers.
             </p>
           </div>

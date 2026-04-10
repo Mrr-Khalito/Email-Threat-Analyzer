@@ -25,41 +25,41 @@ const DashboardHeader: React.FC<Props> = ({ verdictLabel, riskScore }) => {
     <Card className="overflow-hidden">
       <CardBody className="flex flex-col gap-6 lg:flex-row lg:items-center lg:justify-between">
         <div className="space-y-2">
-          <p className="text-xs font-semibold uppercase tracking-[0.22em] text-cyan-300/80">
+          <p className="kicker">
             Dashboard
           </p>
-          <h1 className="text-2xl font-semibold tracking-tight text-slate-50 sm:text-3xl">
+          <h1 className="text-2xl font-semibold tracking-tight text-primary sm:text-3xl">
             Email Threat Analyzer
           </h1>
-          <p className="max-w-2xl text-sm leading-6 text-slate-400 sm:text-base">
+          <p className="max-w-2xl text-sm leading-6 text-secondary sm:text-base">
             Paste an email, upload an .eml file, and review the threat score,
             signals, and recommended next steps.
           </p>
         </div>
 
         {riskScore !== null && riskScore !== undefined ? (
-          <div className="flex items-center gap-3 rounded-2xl border border-slate-800 bg-slate-950/60 px-4 py-3">
+          <div className="surface-muted flex items-center gap-3 px-4 py-3">
             <div
               className={cx(
                 "grid h-12 w-12 place-items-center rounded-2xl border text-sm font-bold",
                 tone === "critical" &&
-                  "border-red-500/20 bg-red-500/10 text-red-200",
+                  "border-red-500/25 bg-red-500/15 text-red-300",
                 tone === "high" &&
-                  "border-orange-500/20 bg-orange-500/10 text-orange-200",
+                  "border-orange-500/25 bg-orange-500/15 text-orange-300",
                 tone === "medium" &&
-                  "border-amber-500/20 bg-amber-500/10 text-amber-200",
+                  "border-amber-500/25 bg-amber-500/15 text-amber-300",
                 tone === "low" &&
-                  "border-cyan-500/20 bg-cyan-500/10 text-cyan-200",
+                  "border-cyan-500/25 bg-cyan-500/15 text-cyan-300",
                 tone === "safe" &&
-                  "border-emerald-500/20 bg-emerald-500/10 text-emerald-200",
+                  "border-emerald-500/25 bg-emerald-500/15 text-emerald-300",
                 tone === "neutral" &&
-                  "border-slate-700 bg-slate-800 text-slate-300",
+                  "border-[hsl(var(--line))] bg-[hsl(var(--surface-2))] text-secondary",
               )}
             >
               {riskScore}
             </div>
             <div>
-              <p className="text-xs font-semibold uppercase tracking-[0.16em] text-slate-500">
+              <p className="kicker">
                 Risk status
               </p>
               <div className="mt-1">

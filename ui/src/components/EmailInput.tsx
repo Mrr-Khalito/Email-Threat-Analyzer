@@ -141,14 +141,14 @@ const EmailInput: React.FC<Props> = ({
       <CardHeader>
         <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
           <div>
-            <h2 className="text-lg font-semibold text-slate-50 sm:text-xl">
+            <h2 className="text-lg font-semibold text-primary sm:text-xl">
               Analyze an email
             </h2>
-            <p className="mt-1 text-sm text-slate-400">
+            <p className="mt-1 text-sm text-secondary">
               Paste full headers + body, or upload a .eml/.txt file.
             </p>
           </div>
-          <div className="rounded-full border border-slate-800 bg-slate-950/50 px-3 py-1 text-xs font-medium text-slate-400">
+          <div className="chip">
             Ctrl/Cmd + Enter to analyze
           </div>
         </div>
@@ -157,7 +157,7 @@ const EmailInput: React.FC<Props> = ({
       <CardBody className="space-y-4">
         <label
           htmlFor={textareaId}
-          className="block text-sm font-medium text-slate-200"
+          className="block text-sm font-medium text-primary"
         >
           Email content
         </label>
@@ -168,15 +168,12 @@ const EmailInput: React.FC<Props> = ({
           onChange={(e) => setEmail(e.target.value)}
           onKeyDown={handleShortcut}
           placeholder="From: example@example.com"
-          className={cx(
-            "min-h-64 w-full rounded-2xl border border-slate-800 bg-slate-950/60 px-4 py-4 text-sm leading-7 text-slate-100 shadow-inner outline-none transition placeholder:text-slate-500 focus:border-cyan-500/50 focus:ring-2 focus:ring-cyan-500/15",
-            "resize-y",
-          )}
+          className={cx("input-textarea")}
           aria-label="Email content input"
           spellCheck={false}
         />
 
-        <div className="flex flex-col gap-3 rounded-2xl border border-slate-800 bg-slate-950/40 p-4 lg:flex-row lg:items-center lg:justify-between">
+        <div className="surface-muted flex flex-col gap-3 p-4 lg:flex-row lg:items-center lg:justify-between">
           <div className="flex flex-wrap items-center gap-3">
             <Button
               type="button"
@@ -205,7 +202,7 @@ const EmailInput: React.FC<Props> = ({
           <div className="flex flex-wrap items-center gap-3">
             {fileName ? (
               <span
-                className="max-w-[18rem] truncate rounded-full border border-slate-800 bg-slate-900 px-3 py-1 text-sm text-slate-300"
+                className="chip max-w-[18rem] truncate text-sm"
                 title={fileName}
               >
                 {fileName}
@@ -232,20 +229,17 @@ const EmailInput: React.FC<Props> = ({
           </div>
         </div>
 
-        <div className="grid gap-3 md:grid-cols-2">
-          <div className="rounded-2xl border border-slate-800 bg-slate-950/40 px-4 py-3 text-sm text-slate-400">
+        <div className="meta-grid">
+          <div className="meta-item">
             Upload files up to 5 MB. Accepted formats: .eml and .txt.
           </div>
-          <div className="rounded-2xl border border-slate-800 bg-slate-950/40 px-4 py-3 text-sm text-slate-400">
+          <div className="meta-item">
             Use the sample to test the full analysis flow quickly.
           </div>
         </div>
 
         {fileError ? (
-          <div
-            role="alert"
-            className="rounded-2xl border border-red-500/20 bg-red-500/10 px-4 py-3 text-sm text-red-200"
-          >
+          <div role="alert" className="alert-danger">
             {fileError}
           </div>
         ) : null}

@@ -42,39 +42,29 @@ function toneColors(tone: ReturnType<typeof riskTone>) {
   switch (tone) {
     case "critical":
       return {
-        ring: "stroke-red-500",
-        text: "text-red-200",
-        glow: "shadow-red-500/20",
-        bar: "bg-red-500",
+        ring: "stroke-[hsl(var(--danger))]",
+        text: "text-[hsl(var(--danger))]",
       };
     case "high":
       return {
-        ring: "stroke-orange-500",
-        text: "text-orange-200",
-        glow: "shadow-orange-500/20",
-        bar: "bg-orange-500",
+        ring: "stroke-[hsl(25_95%_58%)]",
+        text: "text-[hsl(25_95%_58%)]",
       };
     case "medium":
       return {
-        ring: "stroke-amber-500",
-        text: "text-amber-200",
-        glow: "shadow-amber-500/20",
-        bar: "bg-amber-500",
+        ring: "stroke-[hsl(var(--warning))]",
+        text: "text-[hsl(var(--warning))]",
       };
     case "low":
       return {
-        ring: "stroke-cyan-500",
-        text: "text-cyan-200",
-        glow: "shadow-cyan-500/20",
-        bar: "bg-cyan-500",
+        ring: "stroke-[hsl(var(--technical))]",
+        text: "text-[hsl(var(--technical))]",
       };
     case "safe":
     default:
       return {
-        ring: "stroke-emerald-500",
-        text: "text-emerald-200",
-        glow: "shadow-emerald-500/20",
-        bar: "bg-emerald-500",
+        ring: "stroke-[hsl(var(--safe))]",
+        text: "text-[hsl(var(--safe))]",
       };
   }
 }
@@ -87,18 +77,15 @@ const BreakdownRow: React.FC<{
   const safeValue = clampPercent(value);
 
   return (
-    <div className="space-y-2">
-      <div className="flex items-center justify-between gap-3 text-sm text-slate-300">
-        <span className="font-medium text-slate-300">{label}</span>
-        <span className="font-mono text-slate-400">{safeValue}%</span>
+    <div className="risk-row">
+      <div className="risk-row-header">
+        <span className="risk-row-label">{label}</span>
+        <span className="risk-row-value">{safeValue}%</span>
       </div>
-      <div className="h-2 overflow-hidden rounded-full bg-slate-800">
+      <div className="risk-track">
         <div
-          className={cx(
-            "h-full rounded-full transition-[width] duration-500",
-            className,
-          )}
-          style={{ width: `${safeValue}%` }}
+          className={cx("risk-fill", className)}
+          style={{ "--bar-width": `${safeValue}%` } as React.CSSProperties}
         />
       </div>
     </div>
@@ -136,14 +123,14 @@ const ScoreDisplay: React.FC<Props> = ({
   const label = riskLabel?.trim() || scoreLabelFromValue(s);
 
   return (
-    <Card className={cx("overflow-hidden", colors.glow)}>
-      <CardHeader className="border-b border-slate-800 bg-slate-950/40 px-5 py-4">
+    <Card className="overflow-hidden">
+      <CardHeader>
         <div className="flex items-center justify-between gap-3">
           <div>
-            <p className="text-xs font-semibold uppercase tracking-[0.18em] text-slate-500">
+            <p className="kicker">
               Threat score
             </p>
-            <p className="mt-1 text-sm text-slate-400">
+            <p className="panel-description">
               Overall risk from the backend analysis
             </p>
           </div>
@@ -151,15 +138,15 @@ const ScoreDisplay: React.FC<Props> = ({
         </div>
       </CardHeader>
       <CardBody className="space-y-6">
-        <div className="grid gap-5 md:grid-cols-[minmax(14rem,16rem)_1fr] md:items-center">
-          <div className="mx-auto flex w-full max-w-[16rem] flex-col items-center justify-center">
-            <div className="relative aspect-square w-full max-w-[16rem]">
+        <div className="score-layout">
+          <div className="score-ring-shell">
+            <div className="score-ring">
               <svg viewBox="0 0 120 120" className="h-full w-full -rotate-90">
                 <circle
                   cx="60"
                   cy="60"
                   r={radius}
-                  className="fill-none stroke-slate-800"
+                  className="fill-none stroke-[hsl(var(--line))]"
                   strokeWidth="8"
                 />
                 <circle
@@ -180,50 +167,54 @@ const ScoreDisplay: React.FC<Props> = ({
                 <div>
                   <div
                     className={cx(
-                      "text-5xl font-black tracking-tight",
+                      "score-center-value tracking-tight",
                       colors.text,
                     )}
                   >
                     {s}
                   </div>
-                  <div className="mt-1 text-sm font-semibold text-slate-400">
+                  <div className="score-denominator">
                     /100
                   </div>
                 </div>
               </div>
             </div>
             {conf !== null ? (
-              <div className="mt-4 rounded-full border border-slate-800 bg-slate-950/60 px-3 py-1.5 text-sm text-slate-300">
+              <div className="score-confidence">
                 Confidence {conf}%
               </div>
             ) : null}
           </div>
 
-          <div className="space-y-4 rounded-2xl border border-slate-800 bg-slate-950/40 p-4 sm:p-5">
-            <div className="grid gap-4 sm:grid-cols-2">
+          <div className="score-breakdown space-y-4">
+            <div className="breakdown-grid">
               <BreakdownRow
                 label="Technical"
                 value={t ?? 0}
-                className="bg-cyan-500"
+                className="risk-fill--technical"
               />
               <BreakdownRow
                 label="Linguistic"
                 value={l ?? 0}
-                className="bg-violet-500"
+                className="risk-fill--linguistic"
               />
               <BreakdownRow
                 label="Social engineering"
                 value={so ?? 0}
-                className="bg-amber-500"
+                className="risk-fill--social"
               />
               <BreakdownRow
                 label="Domain"
                 value={d ?? 0}
-                className="bg-emerald-500"
+                className="risk-fill--domain"
               />
             </div>
             {ai !== null ? (
-              <BreakdownRow label="AI" value={ai} className="bg-sky-500" />
+              <BreakdownRow
+                label="AI"
+                value={ai}
+                className="risk-fill--ai"
+              />
             ) : null}
           </div>
         </div>
