@@ -1,5 +1,5 @@
 import React, { useId, useRef, useState } from "react";
-import { Button, Card, CardBody, CardHeader, cx } from "./ui";
+import { Button, Card, CardBody, CardHeader } from "./ui";
 
 type Props = {
   email: string;
@@ -139,26 +139,19 @@ const EmailInput: React.FC<Props> = ({
   return (
     <Card>
       <CardHeader>
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+        <div className="input-header">
           <div>
-            <h2 className="text-lg font-semibold text-primary sm:text-xl">
-              Analyze an email
-            </h2>
-            <p className="mt-1 text-sm text-secondary">
+            <h2 className="input-title">Analyze an email</h2>
+            <p className="input-subtitle">
               Paste full headers + body, or upload a .eml/.txt file.
             </p>
           </div>
-          <div className="chip">
-            Ctrl/Cmd + Enter to analyze
-          </div>
+          <div className="chip">Ctrl/Cmd + Enter to analyze</div>
         </div>
       </CardHeader>
 
-      <CardBody className="space-y-4">
-        <label
-          htmlFor={textareaId}
-          className="block text-sm font-medium text-primary"
-        >
+      <CardBody className="input-body">
+        <label htmlFor={textareaId} className="input-label">
           Email content
         </label>
         <textarea
@@ -168,13 +161,13 @@ const EmailInput: React.FC<Props> = ({
           onChange={(e) => setEmail(e.target.value)}
           onKeyDown={handleShortcut}
           placeholder="From: example@example.com"
-          className={cx("input-textarea")}
+          className="input-textarea"
           aria-label="Email content input"
           spellCheck={false}
         />
 
-        <div className="surface-muted flex flex-col gap-3 p-4 lg:flex-row lg:items-center lg:justify-between">
-          <div className="flex flex-wrap items-center gap-3">
+        <div className="input-toolbar">
+          <div className="input-toolbar-group">
             <Button
               type="button"
               variant="secondary"
@@ -187,7 +180,7 @@ const EmailInput: React.FC<Props> = ({
               type="file"
               accept=".eml,.txt"
               onChange={handleFile}
-              className="hidden"
+              className="input-file-input"
             />
 
             <Button type="button" variant="ghost" onClick={handleLoadSample}>
@@ -199,12 +192,9 @@ const EmailInput: React.FC<Props> = ({
             </Button>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="input-toolbar-actions">
             {fileName ? (
-              <span
-                className="chip max-w-[18rem] truncate text-sm"
-                title={fileName}
-              >
+              <span className="input-file-chip" title={fileName}>
                 {fileName}
               </span>
             ) : null}
@@ -232,9 +222,6 @@ const EmailInput: React.FC<Props> = ({
         <div className="meta-grid">
           <div className="meta-item">
             Upload files up to 5 MB. Accepted formats: .eml and .txt.
-          </div>
-          <div className="meta-item">
-            Use the sample to test the full analysis flow quickly.
           </div>
         </div>
 

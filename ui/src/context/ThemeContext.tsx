@@ -23,7 +23,6 @@ function applyThemeClass(theme: Theme) {
   const root = document.documentElement;
   root.classList.toggle("dark", theme === "dark");
   root.setAttribute("data-theme", theme);
-  root.style.colorScheme = theme;
 }
 
 function readStoredTheme(): Theme | null {

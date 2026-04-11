@@ -14,13 +14,13 @@ const ThemeToggle: React.FC = () => {
       onClick={toggleTheme}
       aria-pressed={isDark}
       aria-label={isDark ? "Switch to light mode" : "Switch to dark mode"}
-      className="h-10 rounded-full px-3"
+      className="theme-toggle-btn"
       title={isDark ? "Light mode" : "Dark mode"}
     >
-      <span className="text-base" aria-hidden="true">
+      <span className="theme-toggle-icon" aria-hidden="true">
         {isDark ? "☾" : "☀"}
       </span>
-      <span className="hidden sm:inline">{isDark ? "Dark" : "Light"}</span>
+      <span className="theme-toggle-label">{isDark ? "Dark" : "Light"}</span>
     </Button>
   );
 };

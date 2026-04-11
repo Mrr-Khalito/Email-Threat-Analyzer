@@ -42,29 +42,29 @@ function toneColors(tone: ReturnType<typeof riskTone>) {
   switch (tone) {
     case "critical":
       return {
-        ring: "stroke-[hsl(var(--danger))]",
-        text: "text-[hsl(var(--danger))]",
+        ring: "score-ring-meter--critical",
+        text: "score-center-value--critical",
       };
     case "high":
       return {
-        ring: "stroke-[hsl(25_95%_58%)]",
-        text: "text-[hsl(25_95%_58%)]",
+        ring: "score-ring-meter--high",
+        text: "score-center-value--high",
       };
     case "medium":
       return {
-        ring: "stroke-[hsl(var(--warning))]",
-        text: "text-[hsl(var(--warning))]",
+        ring: "score-ring-meter--medium",
+        text: "score-center-value--medium",
       };
     case "low":
       return {
-        ring: "stroke-[hsl(var(--technical))]",
-        text: "text-[hsl(var(--technical))]",
+        ring: "score-ring-meter--low",
+        text: "score-center-value--low",
       };
     case "safe":
     default:
       return {
-        ring: "stroke-[hsl(var(--safe))]",
-        text: "text-[hsl(var(--safe))]",
+        ring: "score-ring-meter--safe",
+        text: "score-center-value--safe",
       };
   }
 }
@@ -82,12 +82,11 @@ const BreakdownRow: React.FC<{
         <span className="risk-row-label">{label}</span>
         <span className="risk-row-value">{safeValue}%</span>
       </div>
-      <div className="risk-track">
-        <div
-          className={cx("risk-fill", className)}
-          style={{ "--bar-width": `${safeValue}%` } as React.CSSProperties}
-        />
-      </div>
+      <progress
+        className={cx("risk-meter", className)}
+        value={safeValue}
+        max={100}
+      />
     </div>
   );
 };
@@ -123,13 +122,11 @@ const ScoreDisplay: React.FC<Props> = ({
   const label = riskLabel?.trim() || scoreLabelFromValue(s);
 
   return (
-    <Card className="overflow-hidden">
+    <Card className="score-card">
       <CardHeader>
-        <div className="flex items-center justify-between gap-3">
+        <div className="score-header">
           <div>
-            <p className="kicker">
-              Threat score
-            </p>
+            <p className="kicker">Threat score</p>
             <p className="panel-description">
               Overall risk from the backend analysis
             </p>
@@ -137,84 +134,68 @@ const ScoreDisplay: React.FC<Props> = ({
           <Badge tone={tone}>{label}</Badge>
         </div>
       </CardHeader>
-      <CardBody className="space-y-6">
+      <CardBody className="score-body">
         <div className="score-layout">
           <div className="score-ring-shell">
             <div className="score-ring">
-              <svg viewBox="0 0 120 120" className="h-full w-full -rotate-90">
+              <svg viewBox="0 0 120 120" className="score-ring-svg">
                 <circle
                   cx="60"
                   cy="60"
                   r={radius}
-                  className="fill-none stroke-[hsl(var(--line))]"
+                  className="score-ring-bg"
                   strokeWidth="8"
                 />
                 <circle
                   cx="60"
                   cy="60"
                   r={radius}
-                  className={cx(
-                    "fill-none transition-[stroke-dashoffset] duration-500",
-                    colors.ring,
-                  )}
+                  className={cx("score-ring-meter", colors.ring)}
                   strokeWidth="8"
                   strokeLinecap="round"
                   strokeDasharray={circumference}
                   strokeDashoffset={dashOffset}
                 />
               </svg>
-              <div className="absolute inset-0 grid place-items-center text-center">
+              <div className="score-ring-center">
                 <div>
-                  <div
-                    className={cx(
-                      "score-center-value tracking-tight",
-                      colors.text,
-                    )}
-                  >
+                  <div className={cx("score-center-value", colors.text)}>
                     {s}
                   </div>
-                  <div className="score-denominator">
-                    /100
-                  </div>
+                  <div className="score-denominator">/100</div>
                 </div>
               </div>
             </div>
             {conf !== null ? (
-              <div className="score-confidence">
-                Confidence {conf}%
-              </div>
+              <div className="score-confidence">Confidence {conf}%</div>
             ) : null}
           </div>
 
-          <div className="score-breakdown space-y-4">
+          <div className="score-breakdown">
             <div className="breakdown-grid">
               <BreakdownRow
                 label="Technical"
                 value={t ?? 0}
-                className="risk-fill--technical"
+                className="risk-meter--technical"
               />
               <BreakdownRow
                 label="Linguistic"
                 value={l ?? 0}
-                className="risk-fill--linguistic"
+                className="risk-meter--linguistic"
               />
               <BreakdownRow
                 label="Social engineering"
                 value={so ?? 0}
-                className="risk-fill--social"
+                className="risk-meter--social"
               />
               <BreakdownRow
                 label="Domain"
                 value={d ?? 0}
-                className="risk-fill--domain"
+                className="risk-meter--domain"
               />
             </div>
             {ai !== null ? (
-              <BreakdownRow
-                label="AI"
-                value={ai}
-                className="risk-fill--ai"
-              />
+              <BreakdownRow label="AI" value={ai} className="risk-meter--ai" />
             ) : null}
           </div>
         </div>

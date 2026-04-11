@@ -38,7 +38,7 @@ const Settings: React.FC = () => {
         description="Adjust how analyses are stored and how the interface behaves."
       />
 
-      <div className="section-grid-two xl:grid-cols-2">
+      <div className="section-grid-two">
         <Card>
           <CardHeader>
             <h3 className="panel-title">
@@ -48,7 +48,7 @@ const Settings: React.FC = () => {
               Configure how results are retained in this browser.
             </p>
           </CardHeader>
-          <CardBody className="space-y-4">
+          <CardBody className="settings-stack">
             <Toggle
               checked={settings.autoSave}
               onChange={handleAutoSaveToggle}
@@ -56,23 +56,23 @@ const Settings: React.FC = () => {
               description="Automatically store every analysis result in history."
             />
 
-            <div className="surface-muted p-4">
-              <div className="flex items-center justify-between gap-3">
+            <div className="settings-range-panel">
+              <div className="settings-range-head">
                 <div>
                   <label
                     htmlFor="history-range"
-                    className="block text-sm font-semibold text-primary"
+                    className="settings-range-label"
                   >
                     History limit
                   </label>
-                  <p className="mt-1 text-sm text-secondary">
+                  <p className="settings-range-text">
                     Keep between 5 and 100 results.
                   </p>
                 </div>
                 <Badge tone="info">{settings.maxHistoryItems}</Badge>
               </div>
 
-              <div className="mt-4 flex items-center gap-3">
+              <div className="settings-range-control">
                 <input
                   id="history-range"
                   type="range"
@@ -96,14 +96,14 @@ const Settings: React.FC = () => {
               Manage saved analyses and browser storage.
             </p>
           </CardHeader>
-          <CardBody className="space-y-4">
-            <div className="surface-danger p-4">
-              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <CardBody className="settings-stack">
+            <div className="settings-danger-panel">
+              <div className="settings-danger-head">
                 <div>
-                  <h4 className="text-sm font-semibold">
+                  <h4 className="settings-danger-title">
                     Clear history
                   </h4>
-                  <p className="mt-1 text-sm leading-6">
+                  <p className="settings-danger-text">
                     Remove all saved analyses from this browser.
                   </p>
                 </div>
@@ -116,22 +116,22 @@ const Settings: React.FC = () => {
               </div>
 
               {showClearConfirm ? (
-                <div className="surface-muted mt-4 p-4">
-                  <p className="text-sm leading-6 text-secondary">
+                <div className="settings-confirm">
+                  <p className="settings-confirm-text">
                     This will permanently delete {analysisHistory.length} saved{" "}
                     {analysisHistory.length === 1 ? "analysis" : "analyses"}.
                   </p>
-                  <div className="mt-4 flex gap-2">
+                  <div className="settings-confirm-actions">
                     <Button
                       variant="destructive"
-                      className="flex-1"
+                      className="btn-fill"
                       onClick={handleClearHistory}
                     >
                       Delete all
                     </Button>
                     <Button
                       variant="secondary"
-                      className="flex-1"
+                      className="btn-fill"
                       onClick={() => setShowClearConfirm(false)}
                     >
                       Cancel
@@ -144,13 +144,13 @@ const Settings: React.FC = () => {
         </Card>
       </div>
 
-      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+      <div className="settings-meta-grid">
         <Card>
           <CardBody>
             <p className="kicker">
               Application
             </p>
-            <p className="mt-2 text-sm font-medium text-primary">
+            <p className="settings-meta-value">
               Email Threat Analyzer
             </p>
           </CardBody>
@@ -160,7 +160,7 @@ const Settings: React.FC = () => {
             <p className="kicker">
               Version
             </p>
-            <p className="mt-2 text-sm font-medium text-primary">1.0.0</p>
+            <p className="settings-meta-value">1.0.0</p>
           </CardBody>
         </Card>
         <Card>
@@ -168,7 +168,7 @@ const Settings: React.FC = () => {
             <p className="kicker">
               Theme
             </p>
-            <p className="mt-2 flex items-center gap-2 text-sm font-medium text-primary">
+            <p className="settings-meta-status">
               <span
                 className={cx(
                   "tone-dot",
@@ -184,7 +184,7 @@ const Settings: React.FC = () => {
             <p className="kicker">
               Status
             </p>
-            <p className="mt-2 flex items-center gap-2 text-sm font-medium text-primary">
+            <p className="settings-meta-status">
               <span className="tone-dot tone-dot--ready" />
               Ready
             </p>

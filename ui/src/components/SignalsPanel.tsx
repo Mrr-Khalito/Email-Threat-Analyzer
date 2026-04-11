@@ -36,14 +36,14 @@ type Signal = {
 };
 
 const SignalItem: React.FC<{ signal: Signal }> = ({ signal }) => (
-  <div className="signal-row transition hover:border-[hsl(var(--line-strong))]">
-    <div className="flex items-start gap-4">
-      <div className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl border border-[hsl(var(--line))] bg-[hsl(var(--surface-2))] text-lg text-secondary">
+  <div className="signal-item">
+    <div className="signal-main">
+      <div className="signal-icon">
         {signal.icon}
       </div>
-      <div className="min-w-0 flex-1 space-y-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <h4 className="text-sm font-semibold text-primary">
+      <div className="signal-content">
+        <div className="signal-head">
+          <h4 className="signal-title">
             {signal.title}
           </h4>
           <Badge
@@ -58,8 +58,8 @@ const SignalItem: React.FC<{ signal: Signal }> = ({ signal }) => (
             {signal.tone}
           </Badge>
         </div>
-        <p className="text-sm leading-6 text-secondary">{signal.description}</p>
-        {signal.extra ? <div className="pt-1">{signal.extra}</div> : null}
+        <p className="signal-text">{signal.description}</p>
+        {signal.extra ? <div className="signal-extra">{signal.extra}</div> : null}
       </div>
     </div>
   </div>
@@ -155,9 +155,9 @@ const SignalsPanel: React.FC<Props> = ({
   return (
     <Card>
       <CardHeader>
-        <div className="flex items-center justify-between gap-3">
+        <div className="signals-header">
           <div>
-            <h3 className="panel-title sm:text-lg">
+            <h3 className="panel-title signals-title">
               Detailed signals
             </h3>
             <p className="panel-description">
@@ -177,7 +177,7 @@ const SignalsPanel: React.FC<Props> = ({
             description="We did not find any strong indicators of spoofing, risky links, or suspicious language in this analysis."
           />
         ) : (
-          <div className="space-y-3">
+          <div className="signals-list">
             {signals.map((signal) => (
               <SignalItem
                 key={`${signal.title}-${signal.description}`}

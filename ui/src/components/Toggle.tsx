@@ -46,15 +46,15 @@ const Toggle: React.FC<Props> = ({
 
   return (
     <div className="toggle-row">
-      <div className="space-y-1">
+      <div className="toggle-copy">
         <label
           htmlFor={id}
-          className="cursor-pointer text-sm font-semibold text-primary"
+          className="toggle-label"
         >
           {label}
         </label>
         {description ? (
-          <p id={contentId} className="text-sm leading-6 text-secondary">
+          <p id={contentId} className="toggle-description">
             {description}
           </p>
         ) : null}

@@ -28,34 +28,24 @@ export default function Recommendations({ suggestions }: Props) {
   return (
     <Card>
       <CardHeader>
-        <div className="flex items-center justify-between gap-3">
+        <div className="reco-header">
           <div>
-            <h3 className="panel-title sm:text-lg">
-              Recommendations
-            </h3>
-            <p className="panel-description">
-              Actionable next steps based on the analysis.
-            </p>
+            <h3 className="panel-title reco-title">Recommendations</h3>
           </div>
           <Badge tone="info">{cleanedSuggestions.length}</Badge>
         </div>
       </CardHeader>
       <CardBody>
         {cleanedSuggestions.length > 0 ? (
-          <ul className="space-y-3">
+          <ul className="reco-list">
             {cleanedSuggestions.map((suggestion) => (
-              <li
-                key={suggestion}
-                className="surface-muted px-4 py-3 text-sm leading-6"
-              >
+              <li key={suggestion} className="reco-item">
                 {suggestion}
               </li>
             ))}
           </ul>
         ) : (
-          <p className="text-sm italic text-secondary">
-            No suggestions available.
-          </p>
+          <p className="reco-empty">No suggestions available.</p>
         )}
       </CardBody>
     </Card>

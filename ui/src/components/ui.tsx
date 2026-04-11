@@ -85,21 +85,21 @@ export function SectionHeader({
   return (
     <div
       className={cx(
-        "flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between",
+        "section-header",
         className,
       )}
     >
-      <div className="space-y-1">
-        <h2 className="text-lg font-semibold tracking-tight text-primary sm:text-xl">
+      <div className="section-header-copy">
+        <h2 className="section-header-title">
           {title}
         </h2>
         {description ? (
-          <p className="text-sm text-secondary">
+          <p className="section-header-description">
             {description}
           </p>
         ) : null}
       </div>
-      {action ? <div className="shrink-0">{action}</div> : null}
+      {action ? <div className="section-header-action">{action}</div> : null}
     </div>
   );
 }
@@ -167,7 +167,7 @@ export function EmptyState({
       <p className="empty-state__description">
         {description}
       </p>
-      {action ? <div className="mt-6">{action}</div> : null}
+      {action ? <div className="empty-state__action">{action}</div> : null}
     </div>
   );
 }
@@ -176,11 +176,7 @@ export function LoadingState({ label = "Loading" }: { label?: string }) {
   return (
     <div className="loading-state">
       <span className="loading-state__spinner" aria-hidden="true" />
-      <span className="text-sm font-medium">{label}</span>
+      <span className="loading-state__label">{label}</span>
     </div>
   );
-}
-
-export function SectionShell({ children }: { children: React.ReactNode }) {
-  return <section className="space-y-4">{children}</section>;
 }

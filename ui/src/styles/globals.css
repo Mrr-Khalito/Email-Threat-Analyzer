@@ -206,17 +206,21 @@
 }
 
 @layer components {
+
+  /* Overall app shell and page structure. */
   .app-shell {
     min-height: 100vh;
     color: hsl(var(--text-primary));
   }
 
+  /* Overall app shell and page structure. */
   .app-layout {
     min-height: 100vh;
     display: flex;
     flex-direction: column;
   }
 
+  /* Overall app shell and page structure. */
   .app-sidebar {
     position: sticky;
     top: 0;
@@ -228,29 +232,144 @@
     backdrop-filter: blur(14px);
   }
 
+  /* Sidebar navigation layout and branding. */
+  .sidebar-shell {
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* Sidebar navigation layout and branding. */
+  .sidebar-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    padding: 1rem;
+  }
+
+  /* Sidebar navigation layout and branding. */
+  .sidebar-brand {
+    display: flex;
+    min-width: 0;
+    align-items: center;
+    gap: 0.75rem;
+  }
+
+  /* Sidebar navigation layout and branding. */
+  .sidebar-logo {
+    display: grid;
+    width: 2.75rem;
+    height: 2.75rem;
+    place-items: center;
+    border-radius: 1rem;
+    border: 1px solid hsl(var(--line));
+    background: color-mix(in srgb, hsl(var(--primary)) 16%, transparent);
+    color: hsl(var(--primary));
+  }
+
+  /* Sidebar navigation layout and branding. */
+  .sidebar-logo-text {
+    font-size: 1.12rem;
+    font-weight: 700;
+    line-height: 1;
+  }
+
+  /* Sidebar navigation layout and branding. */
+  .sidebar-brand-copy {
+    min-width: 0;
+  }
+
+  /* Sidebar navigation layout and branding. */
+  .sidebar-brand-title {
+    font-size: 1.1rem;
+    font-weight: 650;
+    color: hsl(var(--text-primary));
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Sidebar navigation layout and branding. */
+  .sidebar-theme-mobile {
+    display: block;
+  }
+
+  /* Sidebar navigation layout and branding. */
+  .sidebar-nav {
+    padding: 0 0.75rem 0.75rem;
+  }
+
+  /* Sidebar navigation layout and branding. */
+  .sidebar-nav-list {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0.5rem;
+  }
+
+  /* Sidebar navigation layout and branding. */
   .sidebar-nav-btn {
+    justify-content: flex-start;
+    padding: 0.75rem 1rem;
+    text-align: left;
     border-color: transparent;
     color: hsl(var(--text-secondary));
     background: transparent;
   }
 
+  /* Sidebar navigation layout and branding. */
+  .sidebar-nav-icon {
+    font-size: 1rem;
+    line-height: 1;
+  }
+
+  /* Sidebar navigation layout and branding. */
+  .sidebar-nav-label {
+    display: none;
+  }
+
+  /* Sidebar navigation layout and branding. */
   .sidebar-nav-btn:hover {
     border-color: color-mix(in srgb, hsl(var(--line-strong)) 86%, transparent);
     background: color-mix(in srgb, hsl(var(--surface-2)) 72%, transparent);
     color: hsl(var(--text-primary));
   }
 
+  /* Sidebar navigation layout and branding. */
   .sidebar-nav-btn.is-active {
     border-color: color-mix(in srgb, hsl(var(--primary)) 44%, transparent);
     background: color-mix(in srgb, hsl(var(--primary)) 16%, transparent);
     color: hsl(var(--text-primary));
   }
 
+  /* Sidebar navigation layout and branding. */
+  .sidebar-footer {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    border-top: 1px solid hsl(var(--line));
+    padding: 1rem;
+  }
+
+  /* Sidebar navigation layout and branding. */
+  .sidebar-footer-copy {
+    display: grid;
+    gap: 0.22rem;
+  }
+
+  /* Sidebar navigation layout and branding. */
+  .sidebar-footer-note {
+    font-size: 0.88rem;
+    color: hsl(var(--text-secondary));
+  }
+
+  /* Overall app shell and page structure. */
   .app-main {
     flex: 1;
     overflow-y: auto;
   }
 
+  /* Overall app shell and page structure. */
   .app-content {
     width: 100%;
     max-width: 86rem;
@@ -258,25 +377,30 @@
     padding: 1rem;
   }
 
+  /* Vertical stack layout for each app view. */
   .view-stack {
     display: grid;
     gap: 1rem;
   }
 
+  /* Main dashboard grid layout for summary panels. */
   .dashboard-grid {
     display: grid;
     gap: 1rem;
   }
 
+  /* Grid utility for panels that span full dashboard width. */
   .full-span {
     grid-column: 1 / -1;
   }
 
+  /* Reusable section header and layout scaffolding. */
   .section-grid-two {
     display: grid;
     gap: 1rem;
   }
 
+  /* Compact uppercase label used for small section captions. */
   .kicker {
     font-size: 0.7rem;
     font-weight: 700;
@@ -285,6 +409,7 @@
     color: hsl(var(--text-tertiary));
   }
 
+  /* Card and section heading text style. */
   .panel-title {
     font-size: 1.12rem;
     font-weight: 750;
@@ -293,6 +418,7 @@
     letter-spacing: -0.01em;
   }
 
+  /* Supporting descriptive text under section headings. */
   .panel-description {
     margin-top: 0.3rem;
     font-size: 0.92rem;
@@ -300,6 +426,57 @@
     color: hsl(var(--text-secondary));
   }
 
+  /* Reusable section header and layout scaffolding. */
+  .section-header {
+    display: grid;
+    gap: 0.75rem;
+  }
+
+  /* Reusable section header and layout scaffolding. */
+  .section-header-copy {
+    display: grid;
+    gap: 0.25rem;
+  }
+
+  /* Reusable section header and layout scaffolding. */
+  .section-header-title {
+    font-size: 1.12rem;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    color: hsl(var(--text-primary));
+    line-height: 1.2;
+  }
+
+  /* Reusable section header and layout scaffolding. */
+  .section-header-description {
+    font-size: 0.92rem;
+    color: hsl(var(--text-secondary));
+  }
+
+  /* Reusable section header and layout scaffolding. */
+  .section-header-action {
+    flex-shrink: 0;
+  }
+
+  /* Theme toggle button in sidebar and header areas. */
+  .theme-toggle-btn {
+    height: 2.5rem;
+    border-radius: 999px;
+    padding-inline: 0.75rem;
+  }
+
+  /* Styling for theme toggle icon. */
+  .theme-toggle-icon {
+    font-size: 1rem;
+    line-height: 1;
+  }
+
+  /* Styling for theme toggle label. */
+  .theme-toggle-label {
+    display: none;
+  }
+
+  /* Shared card primitive used across dashboard panels. */
   .ui-card {
     border: 1px solid color-mix(in srgb, hsl(var(--line)) 94%, transparent);
     border-radius: 1rem;
@@ -311,15 +488,18 @@
     backdrop-filter: blur(8px);
   }
 
+  /* Shared card primitive used across dashboard panels. */
   .ui-card-header {
     border-bottom: 1px solid color-mix(in srgb, hsl(var(--line)) 86%, transparent);
     padding: 0.95rem 1.1rem;
   }
 
+  /* Shared card primitive used across dashboard panels. */
   .ui-card-body {
     padding: 1.05rem 1.1rem;
   }
 
+  /* Shared button primitive and interaction states. */
   .ui-btn {
     display: inline-flex;
     align-items: center;
@@ -335,27 +515,32 @@
     text-wrap: nowrap;
   }
 
+  /* Shared button primitive and interaction states. */
   .ui-btn:disabled {
     opacity: 0.58;
     cursor: not-allowed;
   }
 
+  /* Shared button primitive and interaction states. */
   .ui-btn:active:not(:disabled) {
     transform: translateY(1px);
   }
 
+  /* Shared button primitive and interaction states. */
   .ui-btn--sm {
     height: 2.2rem;
     padding: 0 0.88rem;
     font-size: 0.82rem;
   }
 
+  /* Shared button primitive and interaction states. */
   .ui-btn--md {
     height: 2.7rem;
     padding: 0 1.02rem;
     font-size: 0.86rem;
   }
 
+  /* Primary action button style used for high-emphasis actions like Analyze. */
   .ui-btn--primary {
     border-color: color-mix(in srgb, hsl(var(--primary)) 44%, transparent);
     background:
@@ -366,44 +551,52 @@
     box-shadow: 0 14px 28px color-mix(in srgb, hsl(var(--primary)) 24%, transparent);
   }
 
+  /* Hover state for primary action buttons when enabled. */
   .ui-btn--primary:hover:not(:disabled) {
     background: color-mix(in srgb, hsl(var(--primary)) 90%, white 10%);
   }
 
+  /* Secondary action button style for supporting actions. */
   .ui-btn--secondary {
     border-color: color-mix(in srgb, hsl(var(--line)) 94%, transparent);
     background: color-mix(in srgb, hsl(var(--surface-2)) 82%, transparent);
     color: hsl(var(--text-primary));
   }
 
+  /* Shared button primitive and interaction states. */
   .ui-btn--secondary:hover:not(:disabled) {
     border-color: hsl(var(--line-strong));
     background: color-mix(in srgb, hsl(var(--surface-2)) 72%, transparent);
   }
 
+  /* Low-emphasis ghost button style for subtle controls. */
   .ui-btn--ghost {
     border-color: color-mix(in srgb, hsl(var(--line)) 82%, transparent);
     background: transparent;
     color: hsl(var(--text-secondary));
   }
 
+  /* Shared button primitive and interaction states. */
   .ui-btn--ghost:hover:not(:disabled) {
     border-color: color-mix(in srgb, hsl(var(--line-strong)) 82%, transparent);
     background: color-mix(in srgb, hsl(var(--surface-2)) 72%, transparent);
     color: hsl(var(--text-primary));
   }
 
+  /* Destructive action button style for delete and risky actions. */
   .ui-btn--destructive {
     border-color: color-mix(in srgb, hsl(var(--danger)) 44%, transparent);
     background: color-mix(in srgb, hsl(var(--danger)) 20%, transparent);
     color: color-mix(in srgb, hsl(var(--danger)) 80%, white 20%);
   }
 
+  /* Shared button primitive and interaction states. */
   .ui-btn--destructive:hover:not(:disabled) {
     border-color: color-mix(in srgb, hsl(var(--danger)) 58%, transparent);
     background: color-mix(in srgb, hsl(var(--danger)) 24%, transparent);
   }
 
+  /* Shared badge primitive for risk/status labels. */
   .ui-badge {
     display: inline-flex;
     align-items: center;
@@ -416,24 +609,28 @@
     letter-spacing: 0.12em;
   }
 
+  /* Shared badge primitive for risk/status labels. */
   .ui-badge--neutral {
     border-color: color-mix(in srgb, hsl(var(--line)) 90%, transparent);
     background: color-mix(in srgb, hsl(var(--surface-2)) 78%, transparent);
     color: hsl(var(--text-secondary));
   }
 
+  /* Shared badge primitive for risk/status labels. */
   .ui-badge--safe {
     border-color: color-mix(in srgb, hsl(var(--safe)) 36%, transparent);
     background: color-mix(in srgb, hsl(var(--safe)) 14%, transparent);
     color: color-mix(in srgb, hsl(var(--safe)) 80%, white 20%);
   }
 
+  /* Shared badge primitive for risk/status labels. */
   .ui-badge--low {
     border-color: color-mix(in srgb, hsl(var(--technical)) 36%, transparent);
     background: color-mix(in srgb, hsl(var(--technical)) 14%, transparent);
     color: color-mix(in srgb, hsl(var(--technical)) 82%, white 18%);
   }
 
+  /* Warning-tone badges used for medium-risk and caution states. */
   .ui-badge--medium,
   .ui-badge--warning {
     border-color: color-mix(in srgb, hsl(var(--warning)) 40%, transparent);
@@ -441,24 +638,28 @@
     color: color-mix(in srgb, hsl(var(--warning)) 76%, black 10%);
   }
 
+  /* Shared badge primitive for risk/status labels. */
   .ui-badge--high {
     border-color: color-mix(in srgb, hsl(25 95% 58%) 42%, transparent);
     background: color-mix(in srgb, hsl(25 95% 58%) 14%, transparent);
     color: color-mix(in srgb, hsl(25 95% 58%) 78%, white 22%);
   }
 
+  /* Shared badge primitive for risk/status labels. */
   .ui-badge--critical {
     border-color: color-mix(in srgb, hsl(var(--danger)) 44%, transparent);
     background: color-mix(in srgb, hsl(var(--danger)) 16%, transparent);
     color: color-mix(in srgb, hsl(var(--danger)) 78%, white 22%);
   }
 
+  /* Shared badge primitive for risk/status labels. */
   .ui-badge--info {
     border-color: color-mix(in srgb, hsl(var(--ai)) 38%, transparent);
     background: color-mix(in srgb, hsl(var(--ai)) 14%, transparent);
     color: color-mix(in srgb, hsl(var(--ai)) 80%, white 20%);
   }
 
+  /* Empty state messaging block and icon treatment. */
   .empty-state {
     border-radius: 1rem;
     border: 1px dashed color-mix(in srgb, hsl(var(--line)) 90%, transparent);
@@ -467,6 +668,7 @@
     text-align: center;
   }
 
+  /* Empty state messaging block and icon treatment. */
   .empty-state__icon {
     width: 3.2rem;
     height: 3.2rem;
@@ -480,12 +682,14 @@
     font-size: 1.45rem;
   }
 
+  /* Empty state messaging block and icon treatment. */
   .empty-state__title {
     font-size: 1.06rem;
     font-weight: 700;
     color: hsl(var(--text-primary));
   }
 
+  /* Empty state messaging block and icon treatment. */
   .empty-state__description {
     max-width: 40rem;
     margin: 0.5rem auto 0;
@@ -494,6 +698,12 @@
     color: hsl(var(--text-secondary));
   }
 
+  /* Empty state messaging block and icon treatment. */
+  .empty-state__action {
+    margin-top: 1.5rem;
+  }
+
+  /* Loading indicator row used while backend analysis runs. */
   .loading-state {
     display: flex;
     align-items: center;
@@ -505,6 +715,7 @@
     padding: 0.95rem 1rem;
   }
 
+  /* Loading indicator row used while backend analysis runs. */
   .loading-state__spinner {
     width: 1rem;
     height: 1rem;
@@ -514,6 +725,53 @@
     animation: ui-spin 700ms linear infinite;
   }
 
+  /* Loading indicator row used while backend analysis runs. */
+  .loading-state__label {
+    font-size: 0.88rem;
+    font-weight: 600;
+  }
+
+  /* Button utility to let action buttons share equal width. */
+  .btn-fill {
+    flex: 1;
+  }
+
+  /* Header row for the email upload and paste panel. */
+  .input-header {
+    display: grid;
+    gap: 0.75rem;
+  }
+
+  /* Main heading text for the email analysis input card. */
+  .input-title {
+    font-size: 1.12rem;
+    font-weight: 700;
+    color: hsl(var(--text-primary));
+    letter-spacing: -0.01em;
+  }
+
+  /* Helper text under the email input heading. */
+  .input-subtitle {
+    margin-top: 0.25rem;
+    font-size: 0.9rem;
+    color: hsl(var(--text-secondary));
+  }
+
+  /* Main content layout for pasting email text and upload actions. */
+  .input-body {
+    display: grid;
+    gap: 1rem;
+  }
+
+  /* Label text for the email content textarea. */
+  .input-label {
+    display: block;
+    font-size: 0.88rem;
+    font-weight: 600;
+    color: hsl(var(--text-primary));
+  }
+
+  /* Multiline field where users paste full email content. */
   .input-textarea {
     width: 100%;
     min-height: 16rem;
@@ -528,31 +786,60 @@
     resize: vertical;
   }
 
+  /* Placeholder hint text inside the email textarea. */
   .input-textarea::placeholder {
     color: hsl(var(--text-tertiary));
   }
 
+  /* Focused state for the email textarea. */
   .input-textarea:focus {
     border-color: color-mix(in srgb, hsl(var(--primary)) 56%, transparent);
     box-shadow: 0 0 0 3px color-mix(in srgb, hsl(var(--primary)) 18%, transparent);
     outline: none;
   }
 
-  .surface-muted {
+  /* Toolbar that groups upload, sample, clear, download, and analyze actions. */
+  .input-toolbar {
     border-radius: 0.9rem;
     border: 1px solid color-mix(in srgb, hsl(var(--line)) 92%, transparent);
     background: color-mix(in srgb, hsl(var(--surface-2)) 74%, transparent);
+    padding: 1rem;
+    display: grid;
+    gap: 0.75rem;
+  }
+
+  /* Toolbar rows that align upload controls and the analyze/download actions. */
+  .input-toolbar-group,
+  .input-toolbar-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.75rem;
+  }
+
+  /* Hidden native file input used by the upload button. */
+  .input-file-input {
+    display: none;
+  }
+
+  /* Selected filename chip shown after uploading an email file. */
+  .input-file-chip {
+    display: inline-flex;
+    max-width: 18rem;
+    align-items: center;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, hsl(var(--line)) 92%, transparent);
+    background: color-mix(in srgb, hsl(var(--surface-2)) 74%, transparent);
     color: hsl(var(--text-secondary));
-    padding: 0.82rem 0.95rem;
+    padding: 0.34rem 0.72rem;
+    font-size: 0.85rem;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
-  .surface-danger {
-    border-radius: 0.9rem;
-    border: 1px solid color-mix(in srgb, hsl(var(--danger)) 40%, transparent);
-    background: color-mix(in srgb, hsl(var(--danger)) 12%, transparent);
-    color: color-mix(in srgb, hsl(var(--danger)) 78%, white 22%);
-  }
-
+  /* Alert messaging styles for warnings and validation errors. */
   .alert-danger {
     border-radius: 0.9rem;
     border: 1px solid color-mix(in srgb, hsl(var(--danger)) 38%, transparent);
@@ -563,6 +850,7 @@
     line-height: 1.5;
   }
 
+  /* Compact helper chip used for keyboard hints and file metadata. */
   .chip {
     display: inline-flex;
     align-items: center;
@@ -575,11 +863,118 @@
     font-weight: 600;
   }
 
+  /* Dashboard header title and risk summary area. */
+  .dash-head-card {
+    overflow: hidden;
+  }
+
+  /* Dashboard header title and risk summary area. */
+  .dash-head-body {
+    display: grid;
+    gap: 1.5rem;
+  }
+
+  /* Dashboard header title and risk summary area. */
+  .dash-head-copy {
+    display: grid;
+    gap: 0.5rem;
+  }
+
+  /* Main dashboard title text. */
+  .dash-head-title {
+    font-size: 1.6rem;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: hsl(var(--text-primary));
+  }
+
+  /* Dashboard subtitle that explains the analysis workflow. */
+  .dash-head-subtitle {
+    max-width: 42rem;
+    font-size: 0.94rem;
+    line-height: 1.6;
+    color: hsl(var(--text-secondary));
+  }
+
+  /* Risk summary capsule in the dashboard header. */
+  .dash-head-risk {
+    border-radius: 0.9rem;
+    border: 1px solid color-mix(in srgb, hsl(var(--line)) 92%, transparent);
+    background: color-mix(in srgb, hsl(var(--surface-2)) 74%, transparent);
+    padding: 0.75rem 1rem;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.75rem;
+  }
+
+  /* Numeric risk score badge shown in the dashboard header. */
+  .dash-head-score {
+    display: grid;
+    width: 3rem;
+    height: 3rem;
+    place-items: center;
+    border-radius: 1rem;
+    border: 1px solid hsl(var(--line));
+    background: hsl(var(--surface-2));
+    color: hsl(var(--text-secondary));
+    font-size: 0.92rem;
+    font-weight: 700;
+  }
+
+  /* Dashboard header title and risk summary area. */
+  .dash-head-score--critical {
+    border-color: color-mix(in srgb, hsl(var(--danger)) 32%, transparent);
+    background: color-mix(in srgb, hsl(var(--danger)) 14%, transparent);
+    color: color-mix(in srgb, hsl(var(--danger)) 78%, white 22%);
+  }
+
+  /* Dashboard header title and risk summary area. */
+  .dash-head-score--high {
+    border-color: color-mix(in srgb, hsl(25 95% 58%) 32%, transparent);
+    background: color-mix(in srgb, hsl(25 95% 58%) 14%, transparent);
+    color: color-mix(in srgb, hsl(25 95% 58%) 76%, white 24%);
+  }
+
+  /* Dashboard header title and risk summary area. */
+  .dash-head-score--medium {
+    border-color: color-mix(in srgb, hsl(var(--warning)) 34%, transparent);
+    background: color-mix(in srgb, hsl(var(--warning)) 14%, transparent);
+    color: color-mix(in srgb, hsl(var(--warning)) 78%, black 10%);
+  }
+
+  /* Dashboard header title and risk summary area. */
+  .dash-head-score--low {
+    border-color: color-mix(in srgb, hsl(var(--technical)) 34%, transparent);
+    background: color-mix(in srgb, hsl(var(--technical)) 14%, transparent);
+    color: color-mix(in srgb, hsl(var(--technical)) 76%, white 24%);
+  }
+
+  /* Dashboard header title and risk summary area. */
+  .dash-head-score--safe {
+    border-color: color-mix(in srgb, hsl(var(--safe)) 34%, transparent);
+    background: color-mix(in srgb, hsl(var(--safe)) 14%, transparent);
+    color: color-mix(in srgb, hsl(var(--safe)) 76%, white 24%);
+  }
+
+  /* Dashboard header title and risk summary area. */
+  .dash-head-score--neutral {
+    border-color: hsl(var(--line));
+    background: hsl(var(--surface-2));
+    color: hsl(var(--text-secondary));
+  }
+
+  /* Dashboard header title and risk summary area. */
+  .dash-head-badge-wrap {
+    margin-top: 0.25rem;
+  }
+
+  /* Supporting metadata tiles shown under the input panel. */
   .meta-grid {
     display: grid;
     gap: 0.75rem;
   }
 
+  /* Supporting metadata tiles shown under the input panel. */
   .meta-item {
     border-radius: 0.84rem;
     border: 1px solid color-mix(in srgb, hsl(var(--line)) 90%, transparent);
@@ -589,19 +984,67 @@
     color: hsl(var(--text-secondary));
   }
 
-  .truncate-2 {
-    display: -webkit-box;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
+  /* Recommendations panel layout and item presentation. */
+  .reco-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+  }
+
+  /* List container for recommended follow-up actions. */
+  .reco-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: grid;
+    gap: 0.75rem;
+  }
+
+  /* Individual recommendation row styling. */
+  .reco-item {
+    border-radius: 0.9rem;
+    border: 1px solid color-mix(in srgb, hsl(var(--line)) 92%, transparent);
+    background: color-mix(in srgb, hsl(var(--surface-2)) 74%, transparent);
+    color: hsl(var(--text-secondary));
+    padding: 0.75rem 1rem;
+    font-size: 0.9rem;
+    line-height: 1.6;
+  }
+
+  /* Recommendations panel layout and item presentation. */
+  .reco-empty {
+    font-size: 0.9rem;
+    font-style: italic;
+    color: hsl(var(--text-secondary));
+  }
+
+  /* Threat score visualization and circular meter styling. */
+  .score-card {
     overflow: hidden;
   }
 
+  /* Threat score visualization and circular meter styling. */
+  .score-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+  }
+
+  /* Threat score visualization and circular meter styling. */
+  .score-body {
+    display: grid;
+    gap: 1.5rem;
+  }
+
+  /* Layout container for score ring and risk breakdown bars. */
   .score-layout {
     display: grid;
     gap: 1.15rem;
   }
 
+  /* Threat score visualization and circular meter styling. */
   .score-ring-shell {
     width: 100%;
     max-width: 16rem;
@@ -611,6 +1054,7 @@
     align-items: center;
   }
 
+  /* Circular score visualization shell. */
   .score-ring {
     position: relative;
     width: 100%;
@@ -618,12 +1062,93 @@
     aspect-ratio: 1;
   }
 
+  /* Threat score visualization and circular meter styling. */
+  .score-ring-svg {
+    width: 100%;
+    height: 100%;
+    transform: rotate(-90deg);
+  }
+
+  /* Threat score visualization and circular meter styling. */
+  .score-ring-bg {
+    fill: none;
+    stroke: hsl(var(--line));
+  }
+
+  /* Threat score visualization and circular meter styling. */
+  .score-ring-meter {
+    fill: none;
+    transition: stroke-dashoffset 500ms ease;
+  }
+
+  /* Threat score visualization and circular meter styling. */
+  .score-ring-meter--critical {
+    stroke: hsl(var(--danger));
+  }
+
+  /* Threat score visualization and circular meter styling. */
+  .score-ring-meter--high {
+    stroke: hsl(25 95% 58%);
+  }
+
+  /* Threat score visualization and circular meter styling. */
+  .score-ring-meter--medium {
+    stroke: hsl(var(--warning));
+  }
+
+  /* Threat score visualization and circular meter styling. */
+  .score-ring-meter--low {
+    stroke: hsl(var(--technical));
+  }
+
+  /* Threat score visualization and circular meter styling. */
+  .score-ring-meter--safe {
+    stroke: hsl(var(--safe));
+  }
+
+  /* Threat score visualization and circular meter styling. */
+  .score-ring-center {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    text-align: center;
+  }
+
+  /* Threat score visualization and circular meter styling. */
   .score-center-value {
     font-size: clamp(2rem, 4vw, 3rem);
     font-weight: 800;
     line-height: 1;
+    letter-spacing: -0.02em;
   }
 
+  /* Threat score visualization and circular meter styling. */
+  .score-center-value--critical {
+    color: hsl(var(--danger));
+  }
+
+  /* Threat score visualization and circular meter styling. */
+  .score-center-value--high {
+    color: hsl(25 95% 58%);
+  }
+
+  /* Threat score visualization and circular meter styling. */
+  .score-center-value--medium {
+    color: hsl(var(--warning));
+  }
+
+  /* Threat score visualization and circular meter styling. */
+  .score-center-value--low {
+    color: hsl(var(--technical));
+  }
+
+  /* Threat score visualization and circular meter styling. */
+  .score-center-value--safe {
+    color: hsl(var(--safe));
+  }
+
+  /* Threat score visualization and circular meter styling. */
   .score-denominator {
     margin-top: 0.2rem;
     font-size: 0.88rem;
@@ -631,6 +1156,7 @@
     color: hsl(var(--text-tertiary));
   }
 
+  /* Threat score visualization and circular meter styling. */
   .score-confidence {
     margin-top: 0.82rem;
     border-radius: 999px;
@@ -641,26 +1167,32 @@
     padding: 0.35rem 0.7rem;
   }
 
+  /* Container for weighted risk component breakdown. */
   .score-breakdown {
     border-radius: 0.95rem;
     border: 1px solid color-mix(in srgb, hsl(var(--line)) 92%, transparent);
     background: color-mix(in srgb, hsl(var(--surface-2)) 72%, transparent);
     padding: 0.95rem;
     min-width: 0;
+    display: grid;
+    gap: 1rem;
   }
 
+  /* Risk breakdown grid layout. */
   .breakdown-grid {
     display: grid;
     gap: 0.9rem;
     grid-template-columns: 1fr;
   }
 
+  /* Risk component rows and progress meter styling. */
   .risk-row {
     display: grid;
     gap: 0.5rem;
     min-width: 0;
   }
 
+  /* Risk component rows and progress meter styling. */
   .risk-row-header {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
@@ -669,6 +1201,7 @@
     font-size: 0.86rem;
   }
 
+  /* Risk component rows and progress meter styling. */
   .risk-row-label {
     color: hsl(var(--text-secondary));
     font-weight: 600;
@@ -677,47 +1210,71 @@
     word-break: normal;
   }
 
+  /* Risk component rows and progress meter styling. */
   .risk-row-value {
     color: hsl(var(--text-tertiary));
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace;
     font-size: 0.8rem;
   }
 
-  .risk-track {
+  /* Progress bar track for each risk component. */
+  .risk-meter {
+    width: 100%;
     height: 0.5rem;
+    border: 0;
     border-radius: 999px;
     overflow: hidden;
     background: color-mix(in srgb, hsl(var(--surface-3)) 84%, transparent);
+    appearance: none;
+    --risk-meter-color: hsl(var(--technical));
   }
 
-  .risk-fill {
-    height: 100%;
-    width: var(--bar-width, 0%);
-    max-width: 100%;
+  /* Risk component rows and progress meter styling. */
+  .risk-meter::-webkit-progress-bar {
+    background: color-mix(in srgb, hsl(var(--surface-3)) 84%, transparent);
+    border-radius: 999px;
+  }
+
+  /* Risk component rows and progress meter styling. */
+  .risk-meter::-webkit-progress-value {
+    background: var(--risk-meter-color);
     border-radius: 999px;
     transition: width 460ms ease;
   }
 
-  .risk-fill--technical {
-    background: hsl(var(--technical));
+  /* Risk component rows and progress meter styling. */
+  .risk-meter::-moz-progress-bar {
+    background: var(--risk-meter-color);
+    border-radius: 999px;
+    transition: width 460ms ease;
   }
 
-  .risk-fill--linguistic {
-    background: hsl(var(--linguistic));
+  /* Risk component rows and progress meter styling. */
+  .risk-meter--technical {
+    --risk-meter-color: hsl(var(--technical));
   }
 
-  .risk-fill--social {
-    background: hsl(var(--social));
+  /* Risk component rows and progress meter styling. */
+  .risk-meter--linguistic {
+    --risk-meter-color: hsl(var(--linguistic));
   }
 
-  .risk-fill--domain {
-    background: hsl(var(--domain));
+  /* Risk component rows and progress meter styling. */
+  .risk-meter--social {
+    --risk-meter-color: hsl(var(--social));
   }
 
-  .risk-fill--ai {
-    background: hsl(var(--ai));
+  /* Risk component rows and progress meter styling. */
+  .risk-meter--domain {
+    --risk-meter-color: hsl(var(--domain));
   }
 
+  /* Risk component rows and progress meter styling. */
+  .risk-meter--ai {
+    --risk-meter-color: hsl(var(--ai));
+  }
+
+  /* Suspicious link list row styling. */
   .link-row {
     border-radius: 0.95rem;
     border: 1px solid color-mix(in srgb, hsl(var(--line)) 92%, transparent);
@@ -726,16 +1283,34 @@
     transition: border-color 160ms ease, background-color 160ms ease;
   }
 
+  /* Suspicious link list row styling. */
   .link-row:hover {
     border-color: hsl(var(--line-strong));
     background: color-mix(in srgb, hsl(var(--surface-2)) 76%, transparent);
   }
 
+  /* Suspicious link list row styling. */
   .link-row-main {
     display: grid;
     gap: 0.75rem;
   }
 
+  /* Suspicious link list row styling. */
+  .link-info {
+    min-width: 0;
+    display: grid;
+    gap: 0.75rem;
+  }
+
+  /* Suspicious link list row styling. */
+  .link-badge-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  /* Suspicious link list row styling. */
   .link-url {
     color: hsl(var(--link));
     text-decoration: underline;
@@ -746,12 +1321,112 @@
     overflow-wrap: anywhere;
   }
 
+  /* Suspicious link list row styling. */
   .link-actions {
     display: flex;
     gap: 0.5rem;
     flex-wrap: wrap;
   }
 
+  /* Suspicious links panel header, list, and modal details. */
+  .links-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+  }
+
+  /* Suspicious links panel header, list, and modal details. */
+  .links-body {
+    display: grid;
+    gap: 1rem;
+  }
+
+  /* List of suspicious links from analysis output. */
+  .links-list {
+    display: grid;
+    gap: 0.75rem;
+  }
+
+  /* Suspicious links panel header, list, and modal details. */
+  .links-modal-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 0.75rem;
+  }
+
+  /* Suspicious links panel header, list, and modal details. */
+  .links-modal-title {
+    font-size: 1.12rem;
+    font-weight: 700;
+    color: hsl(var(--text-primary));
+    line-height: 1.25;
+  }
+
+  /* Suspicious links panel header, list, and modal details. */
+  .links-modal-domain {
+    margin-top: 0.25rem;
+    font-size: 0.9rem;
+    color: hsl(var(--text-secondary));
+  }
+
+  /* Suspicious links panel header, list, and modal details. */
+  .links-modal-body {
+    display: grid;
+    gap: 1rem;
+  }
+
+  /* Suspicious links panel header, list, and modal details. */
+  .links-modal-url {
+    border-radius: 0.9rem;
+    border: 1px solid color-mix(in srgb, hsl(var(--line)) 92%, transparent);
+    background: color-mix(in srgb, hsl(var(--surface-2)) 74%, transparent);
+    color: hsl(var(--text-secondary));
+    padding: 1rem;
+    font-size: 0.9rem;
+    line-height: 1.6;
+    overflow-wrap: anywhere;
+  }
+
+  /* Suspicious links panel header, list, and modal details. */
+  .links-modal-reasons {
+    border-radius: 0.9rem;
+    border: 1px solid color-mix(in srgb, hsl(var(--line)) 92%, transparent);
+    background: color-mix(in srgb, hsl(var(--surface-2)) 74%, transparent);
+    padding: 1rem;
+    display: grid;
+    gap: 0.5rem;
+  }
+
+  /* Suspicious links panel header, list, and modal details. */
+  .links-modal-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    padding-top: 0.25rem;
+  }
+
+  /* Warning block shown before opening a flagged URL. */
+  .links-modal-warning {
+    border-radius: 0.9rem;
+    border: 1px solid color-mix(in srgb, hsl(var(--danger)) 40%, transparent);
+    background: color-mix(in srgb, hsl(var(--danger)) 12%, transparent);
+    color: color-mix(in srgb, hsl(var(--danger)) 78%, white 22%);
+    padding: 1rem;
+    font-size: 0.9rem;
+  }
+
+  /* Hidden clipboard helper element for copy fallback. */
+  .clipboard-helper {
+    position: fixed;
+    top: 0;
+    left: -9999px;
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  /* Inline feedback banner styling. */
   .feedback-banner {
     border-radius: 0.84rem;
     border: 1px solid color-mix(in srgb, hsl(var(--line)) 90%, transparent);
@@ -761,6 +1436,7 @@
     color: hsl(var(--text-secondary));
   }
 
+  /* Shared modal overlay and action row styling. */
   .modal-overlay {
     position: fixed;
     inset: 0;
@@ -772,11 +1448,13 @@
     padding: 1rem;
   }
 
+  /* Shared modal overlay and action row styling. */
   .modal-shell {
     width: 100%;
     max-width: 42rem;
   }
 
+  /* Shared modal overlay and action row styling. */
   .modal-actions {
     display: flex;
     flex-wrap: wrap;
@@ -786,13 +1464,91 @@
     border-top: 1px solid color-mix(in srgb, hsl(var(--line)) 84%, transparent);
   }
 
-  .signal-row {
+  /* Single detailed signal card in the signals panel. */
+  .signal-item {
     border-radius: 0.92rem;
     border: 1px solid color-mix(in srgb, hsl(var(--line)) 92%, transparent);
     background: color-mix(in srgb, hsl(var(--surface-2)) 73%, transparent);
     padding: 0.9rem;
+    transition: border-color 180ms ease;
   }
 
+  /* Detailed signal card styling. */
+  .signal-item:hover {
+    border-color: hsl(var(--line-strong));
+  }
+
+  /* Detailed signal card styling. */
+  .signal-main {
+    display: flex;
+    align-items: flex-start;
+    gap: 1rem;
+  }
+
+  /* Detailed signal card styling. */
+  .signal-icon {
+    display: grid;
+    width: 2.75rem;
+    height: 2.75rem;
+    flex-shrink: 0;
+    place-items: center;
+    border-radius: 1rem;
+    border: 1px solid hsl(var(--line));
+    background: hsl(var(--surface-2));
+    color: hsl(var(--text-secondary));
+    font-size: 1.1rem;
+  }
+
+  /* Detailed signal card styling. */
+  .signal-content {
+    min-width: 0;
+    flex: 1;
+    display: grid;
+    gap: 0.5rem;
+  }
+
+  /* Detailed signal card styling. */
+  .signal-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  /* Detailed signal card styling. */
+  .signal-title {
+    font-size: 0.9rem;
+    font-weight: 650;
+    color: hsl(var(--text-primary));
+  }
+
+  /* Detailed signal card styling. */
+  .signal-text {
+    font-size: 0.9rem;
+    line-height: 1.55;
+    color: hsl(var(--text-secondary));
+  }
+
+  /* Detailed signal card styling. */
+  .signal-extra {
+    padding-top: 0.25rem;
+  }
+
+  /* Signals panel heading and stacked list layout. */
+  .signals-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+  }
+
+  /* Signals panel heading and stacked list layout. */
+  .signals-list {
+    display: grid;
+    gap: 0.75rem;
+  }
+
+  /* Small status indicator dot used in settings summaries. */
   .tone-dot {
     display: inline-block;
     width: 0.62rem;
@@ -800,18 +1556,22 @@
     border-radius: 999px;
   }
 
+  /* Theme/status dot indicators in settings summary cards. */
   .tone-dot--dark {
     background: hsl(var(--primary));
   }
 
+  /* Theme/status dot indicators in settings summary cards. */
   .tone-dot--light {
     background: hsl(var(--warning));
   }
 
+  /* Theme/status dot indicators in settings summary cards. */
   .tone-dot--ready {
     background: hsl(var(--safe));
   }
 
+  /* Toggle switch control and descriptive copy styling. */
   .toggle-row {
     display: flex;
     align-items: flex-start;
@@ -823,6 +1583,28 @@
     padding: 0.84rem;
   }
 
+  /* Toggle switch control and descriptive copy styling. */
+  .toggle-copy {
+    display: grid;
+    gap: 0.25rem;
+  }
+
+  /* Toggle switch control and descriptive copy styling. */
+  .toggle-label {
+    cursor: pointer;
+    font-size: 0.88rem;
+    font-weight: 650;
+    color: hsl(var(--text-primary));
+  }
+
+  /* Toggle switch control and descriptive copy styling. */
+  .toggle-description {
+    font-size: 0.9rem;
+    line-height: 1.55;
+    color: hsl(var(--text-secondary));
+  }
+
+  /* Toggle switch control and descriptive copy styling. */
   .toggle-switch {
     position: relative;
     display: inline-flex;
@@ -835,11 +1617,13 @@
     transition: background-color 160ms ease, border-color 160ms ease;
   }
 
+  /* Toggle switch control and descriptive copy styling. */
   .toggle-switch.is-on {
     border-color: color-mix(in srgb, hsl(var(--primary)) 52%, transparent);
     background: color-mix(in srgb, hsl(var(--primary)) 72%, transparent);
   }
 
+  /* Toggle switch control and descriptive copy styling. */
   .toggle-knob {
     display: inline-block;
     width: 1.26rem;
@@ -851,10 +1635,12 @@
     transition: transform 170ms ease;
   }
 
+  /* Toggle switch control and descriptive copy styling. */
   .toggle-switch.is-on .toggle-knob {
     transform: translateX(1.4rem);
   }
 
+  /* Range slider control styling for numeric settings. */
   .range-input {
     width: 100%;
     height: 0.44rem;
@@ -864,11 +1650,253 @@
     accent-color: hsl(var(--primary));
   }
 
+  /* Settings view panels, summaries, and destructive actions. */
+  .settings-stack {
+    display: grid;
+    gap: 1rem;
+  }
+
+  /* History limit settings panel and slider container. */
+  .settings-range-panel {
+    border-radius: 0.9rem;
+    border: 1px solid color-mix(in srgb, hsl(var(--line)) 92%, transparent);
+    background: color-mix(in srgb, hsl(var(--surface-2)) 74%, transparent);
+    padding: 1rem;
+    display: grid;
+    gap: 1rem;
+  }
+
+  /* Settings view panels, summaries, and destructive actions. */
+  .settings-range-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+  }
+
+  /* Settings view panels, summaries, and destructive actions. */
+  .settings-range-label {
+    display: block;
+    font-size: 0.88rem;
+    font-weight: 650;
+    color: hsl(var(--text-primary));
+  }
+
+  /* Settings view panels, summaries, and destructive actions. */
+  .settings-range-text {
+    margin-top: 0.25rem;
+    font-size: 0.9rem;
+    color: hsl(var(--text-secondary));
+  }
+
+  /* Settings view panels, summaries, and destructive actions. */
+  .settings-range-control {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+  }
+
+  /* Danger zone panel for clearing local analysis history. */
+  .settings-danger-panel {
+    border-radius: 0.9rem;
+    border: 1px solid color-mix(in srgb, hsl(var(--danger)) 40%, transparent);
+    background: color-mix(in srgb, hsl(var(--danger)) 12%, transparent);
+    color: color-mix(in srgb, hsl(var(--danger)) 78%, white 22%);
+    padding: 1rem;
+  }
+
+  /* Settings view panels, summaries, and destructive actions. */
+  .settings-danger-head {
+    display: grid;
+    gap: 0.75rem;
+  }
+
+  /* Settings view panels, summaries, and destructive actions. */
+  .settings-danger-title {
+    font-size: 0.88rem;
+    font-weight: 650;
+  }
+
+  /* Settings view panels, summaries, and destructive actions. */
+  .settings-danger-text {
+    margin-top: 0.25rem;
+    font-size: 0.9rem;
+    line-height: 1.55;
+  }
+
+  /* Settings view panels, summaries, and destructive actions. */
+  .settings-confirm {
+    border-radius: 0.9rem;
+    border: 1px solid color-mix(in srgb, hsl(var(--line)) 92%, transparent);
+    background: color-mix(in srgb, hsl(var(--surface-2)) 74%, transparent);
+    color: hsl(var(--text-secondary));
+    padding: 1rem;
+    margin-top: 1rem;
+  }
+
+  /* Settings view panels, summaries, and destructive actions. */
+  .settings-confirm-text {
+    font-size: 0.9rem;
+    line-height: 1.55;
+    color: hsl(var(--text-secondary));
+  }
+
+  /* Settings view panels, summaries, and destructive actions. */
+  .settings-confirm-actions {
+    display: flex;
+    gap: 0.5rem;
+    margin-top: 1rem;
+  }
+
+  /* Settings view panels, summaries, and destructive actions. */
+  .settings-meta-grid {
+    display: grid;
+    gap: 1rem;
+  }
+
+  /* Settings view panels, summaries, and destructive actions. */
+  .settings-meta-value {
+    margin-top: 0.5rem;
+    font-size: 0.9rem;
+    font-weight: 500;
+    color: hsl(var(--text-primary));
+  }
+
+  /* Settings view panels, summaries, and destructive actions. */
+  .settings-meta-status {
+    margin-top: 0.5rem;
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    font-size: 0.9rem;
+    font-weight: 500;
+    color: hsl(var(--text-primary));
+  }
+
+  /* History cards, overlays, and history management dialogs. */
   .history-grid {
     display: grid;
     gap: 1rem;
   }
 
+  /* History cards, overlays, and history management dialogs. */
+  .history-item {
+    position: relative;
+  }
+
+  /* Saved analysis history card shell. */
+  .history-card {
+    overflow: hidden;
+  }
+
+  /* History cards, overlays, and history management dialogs. */
+  .history-card-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 0.75rem;
+  }
+
+  /* History cards, overlays, and history management dialogs. */
+  .history-date {
+    margin-top: 0.25rem;
+    font-size: 0.88rem;
+    color: hsl(var(--text-secondary));
+  }
+
+  /* History cards, overlays, and history management dialogs. */
+  .history-card-body {
+    display: grid;
+    gap: 1rem;
+  }
+
+  /* History cards, overlays, and history management dialogs. */
+  .history-score-row {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 1rem;
+  }
+
+  /* History cards, overlays, and history management dialogs. */
+  .history-score-value {
+    margin-top: 0.25rem;
+    font-size: 2.2rem;
+    font-weight: 900;
+    line-height: 1;
+    letter-spacing: -0.02em;
+  }
+
+  /* History cards, overlays, and history management dialogs. */
+  .history-score-value--critical {
+    color: hsl(var(--danger));
+  }
+
+  /* History cards, overlays, and history management dialogs. */
+  .history-score-value--high {
+    color: hsl(25 95% 58%);
+  }
+
+  /* History cards, overlays, and history management dialogs. */
+  .history-score-value--medium {
+    color: hsl(var(--warning));
+  }
+
+  /* History cards, overlays, and history management dialogs. */
+  .history-score-value--low {
+    color: hsl(var(--technical));
+  }
+
+  /* History cards, overlays, and history management dialogs. */
+  .history-score-value--safe {
+    color: hsl(var(--safe));
+  }
+
+  /* History cards, overlays, and history management dialogs. */
+  .history-score-denom {
+    margin-left: 0.25rem;
+    font-size: 1rem;
+    font-weight: 600;
+    color: hsl(var(--text-tertiary));
+  }
+
+  /* History cards, overlays, and history management dialogs. */
+  .history-meta {
+    display: grid;
+    gap: 0.75rem;
+  }
+
+  /* History cards, overlays, and history management dialogs. */
+  .history-subject {
+    margin-top: 0.25rem;
+    font-size: 0.9rem;
+    color: hsl(var(--text-primary));
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    overflow: hidden;
+  }
+
+  /* History cards, overlays, and history management dialogs. */
+  .history-from {
+    margin-top: 0.25rem;
+    font-size: 0.9rem;
+    color: hsl(var(--text-secondary));
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* History cards, overlays, and history management dialogs. */
+  .history-actions {
+    display: flex;
+    gap: 0.5rem;
+    padding-top: 0.25rem;
+  }
+
+  /* Bullet list of technical reasons for flagged links. */
   .reasons-list {
     margin: 0;
     padding-left: 1rem;
@@ -879,6 +1907,7 @@
     font-size: 0.9rem;
   }
 
+  /* Inline confirmation overlay used before deleting one history item. */
   .history-overlay {
     position: absolute;
     inset-inline: 1rem;
@@ -891,21 +1920,50 @@
     padding: 0.86rem;
   }
 
-  .text-primary {
+  /* History cards, overlays, and history management dialogs. */
+  .history-overlay-title {
+    font-size: 0.9rem;
+    font-weight: 600;
+    color: hsl(var(--danger));
+  }
+
+  /* History cards, overlays, and history management dialogs. */
+  .history-overlay-actions {
+    margin-top: 1rem;
+    display: flex;
+    gap: 0.5rem;
+  }
+
+  /* History cards, overlays, and history management dialogs. */
+  .history-footer {
+    display: flex;
+    justify-content: flex-end;
+  }
+
+  /* Modal container for clearing all saved history. */
+  .history-clear-modal {
+    width: 100%;
+    max-width: 28rem;
+  }
+
+  /* History cards, overlays, and history management dialogs. */
+  .history-clear-title {
+    font-size: 1.12rem;
+    font-weight: 700;
     color: hsl(var(--text-primary));
   }
 
-  .text-secondary {
+  /* History cards, overlays, and history management dialogs. */
+  .history-clear-text {
+    margin-top: 0.25rem;
+    font-size: 0.9rem;
     color: hsl(var(--text-secondary));
   }
 
-  .text-tertiary {
-    color: hsl(var(--text-tertiary));
-  }
-
-  .font-mono-soft {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace;
-    color: hsl(var(--text-secondary));
+  /* History cards, overlays, and history management dialogs. */
+  .history-clear-actions {
+    display: flex;
+    gap: 0.5rem;
   }
 
   @keyframes ui-spin {
@@ -919,35 +1977,107 @@
   }
 
   @media (min-width: 640px) {
+
+    /* Overall app shell and page structure. */
     .app-content {
       padding: 1.35rem;
     }
 
+    /* Reusable section header and layout scaffolding. */
+    .section-header {
+      grid-template-columns: minmax(0, 1fr) auto;
+      align-items: end;
+    }
+
+    /* Reusable section header and layout scaffolding. */
+    .section-header-title {
+      font-size: 1.25rem;
+    }
+
+    /* Show theme and nav labels from small screens upward. */
+    .theme-toggle-label,
+    .sidebar-nav-label {
+      display: inline;
+    }
+
+    /* Sidebar navigation layout and branding. */
+    .sidebar-top {
+      padding-inline: 1.5rem;
+    }
+
+    /* Header row for the email upload and paste panel. */
+    .input-header {
+      grid-template-columns: minmax(0, 1fr) auto;
+      align-items: end;
+    }
+
+    /* Increase primary page headings on wider screens. */
+    .input-title,
+    .dash-head-title {
+      font-size: 1.9rem;
+    }
+
+    /* Settings view panels, summaries, and destructive actions. */
+    .settings-danger-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+    }
+
+    /* Promote panel titles for signals, recommendations, and links. */
+    .signals-title,
+    .reco-title,
+    .links-title {
+      font-size: 1.2rem;
+    }
+
+    /* Add extra horizontal breathing room inside cards on larger screens. */
     .ui-card-header,
     .ui-card-body {
       padding-inline: 1.22rem;
     }
 
+    /* Supporting metadata tiles shown under the input panel. */
     .meta-grid {
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }
 
+    /* Suspicious link list row styling. */
     .link-row-main {
       grid-template-columns: minmax(0, 1fr) auto;
       align-items: center;
       column-gap: 1rem;
     }
 
+    /* Suspicious link list row styling. */
+    .link-actions {
+      justify-content: flex-end;
+    }
+
+    /* Shared modal overlay and action row styling. */
     .modal-actions {
       flex-wrap: nowrap;
     }
   }
 
+  @media (min-width: 768px) {
+
+    /* Switch history cards and settings summaries to a two-column grid. */
+    .history-grid,
+    .settings-meta-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
   @media (min-width: 1024px) {
+
+    /* Overall app shell and page structure. */
     .app-layout {
       flex-direction: row;
     }
 
+    /* Overall app shell and page structure. */
     .app-sidebar {
       width: 19rem;
       min-height: 100vh;
@@ -955,16 +2085,70 @@
       border-bottom: 0;
     }
 
+    /* Sidebar navigation layout and branding. */
+    .sidebar-top {
+      align-items: flex-start;
+      justify-content: flex-start;
+      gap: 1.25rem;
+      padding: 1.5rem;
+    }
+
+    /* Sidebar navigation layout and branding. */
+    .sidebar-theme-mobile {
+      display: none;
+    }
+
+    /* Sidebar navigation layout and branding. */
+    .sidebar-nav {
+      display: flex;
+      flex: 1;
+      flex-direction: column;
+      padding-inline: 1rem;
+      padding-bottom: 1rem;
+    }
+
+    /* Sidebar navigation layout and branding. */
+    .sidebar-nav-list {
+      grid-template-columns: 1fr;
+    }
+
+    /* Sidebar navigation layout and branding. */
+    .sidebar-nav-btn {
+      width: 100%;
+    }
+
+    /* Sidebar navigation layout and branding. */
+    .sidebar-footer {
+      display: flex;
+      padding-inline: 1.5rem;
+    }
+
+    /* Dashboard header title and risk summary area. */
+    .dash-head-body {
+      grid-template-columns: minmax(0, 1fr) auto;
+      align-items: center;
+    }
+
+    /* Toolbar that groups upload, sample, clear, download, and analyze actions. */
+    .input-toolbar {
+      grid-template-columns: minmax(0, 1fr) auto;
+      align-items: center;
+    }
+
+    /* Reusable section header and layout scaffolding. */
     .section-grid-two {
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }
   }
 
   @media (min-width: 1140px) {
+
+    /* Main dashboard grid layout for summary panels. */
     .dashboard-grid {
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }
 
+    /* Layout container for score ring and risk breakdown bars. */
     .score-layout {
       grid-template-columns: minmax(12.5rem, 14rem) minmax(0, 1fr);
       align-items: center;
@@ -972,12 +2156,21 @@
   }
 
   @media (min-width: 1480px) {
+
+    /* Risk breakdown grid layout. */
     .breakdown-grid {
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }
   }
 
   @media (min-width: 1280px) {
+
+    /* Settings view panels, summaries, and destructive actions. */
+    .settings-meta-grid {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
+
+    /* History cards, overlays, and history management dialogs. */
     .history-grid {
       grid-template-columns: repeat(3, minmax(0, 1fr));
     }
