@@ -143,7 +143,8 @@ const EmailInput: React.FC<Props> = ({
           <div>
             <h2 className="input-title">Analyze an email</h2>
             <p className="input-subtitle">
-              Paste full headers + body, or upload a .eml/.txt file.
+              Paste full headers + body, or upload a .eml/.txt file.Upload files
+              up to 5 MB.
             </p>
           </div>
           <div className="chip">Ctrl/Cmd + Enter to analyze</div>
@@ -218,12 +219,6 @@ const EmailInput: React.FC<Props> = ({
             >
               {loading ? "Analyzing…" : "Analyze email"}
             </Button>
-          </div>
-        </div>
-
-        <div className="meta-grid">
-          <div className="meta-item">
-            Upload files up to 5 MB. Accepted formats: .eml and .txt.
           </div>
         </div>
 

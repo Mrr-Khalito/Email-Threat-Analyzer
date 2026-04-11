@@ -158,7 +158,11 @@ function LinkRow({
         </div>
 
         <div className="link-actions">
-          <Button variant="ghost" onClick={onInspect}>
+          <Button
+            variant="ghost"
+            className="btn-details-green"
+            onClick={onInspect}
+          >
             Details
           </Button>
           <Button variant="secondary" onClick={onCopy}>
@@ -297,9 +301,11 @@ export default function SuspiciousLinks({ links }: Props) {
           <div>
             <h3 className="panel-title links-title">Suspicious links</h3>
           </div>
-          <Button variant="ghost" onClick={() => setListVisible((v) => !v)}>
-            {listVisible ? "Hide" : "Show"}
-          </Button>
+          {normalizedLinks.length > 0 ? (
+            <Button variant="ghost" onClick={() => setListVisible((v) => !v)}>
+              {listVisible ? "Hide" : "Show"}
+            </Button>
+          ) : null}
         </div>
       </CardHeader>
 
@@ -426,7 +432,6 @@ export default function SuspiciousLinks({ links }: Props) {
                     <>
                       <Button
                         variant="secondary"
-                        className="btn-action"
                         onClick={() => selected && handleCopy(selected.url)}
                       >
                         Copy

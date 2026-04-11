@@ -41,9 +41,7 @@ const Settings: React.FC = () => {
       <div className="section-grid-two">
         <Card>
           <CardHeader>
-            <h3 className="panel-title">
-              Analysis preferences
-            </h3>
+            <h3 className="panel-title">Analysis preferences</h3>
             <p className="panel-description">
               Configure how results are retained in this browser.
             </p>
@@ -89,9 +87,7 @@ const Settings: React.FC = () => {
 
         <Card>
           <CardHeader>
-            <h3 className="panel-title">
-              Data management
-            </h3>
+            <h3 className="panel-title">Data management</h3>
             <p className="panel-description">
               Manage saved analyses and browser storage.
             </p>
@@ -100,9 +96,7 @@ const Settings: React.FC = () => {
             <div className="settings-danger-panel">
               <div className="settings-danger-head">
                 <div>
-                  <h4 className="settings-danger-title">
-                    Clear history
-                  </h4>
+                  <h4 className="settings-danger-title">Clear history</h4>
                   <p className="settings-danger-text">
                     Remove all saved analyses from this browser.
                   </p>
@@ -148,27 +142,19 @@ const Settings: React.FC = () => {
       <div className="settings-meta-grid">
         <Card>
           <CardBody>
-            <p className="kicker">
-              Application
-            </p>
-            <p className="settings-meta-value">
-              MailGuardAI
-            </p>
+            <p className="kicker">Application</p>
+            <p className="settings-meta-value">MailGuardAI</p>
           </CardBody>
         </Card>
         <Card>
           <CardBody>
-            <p className="kicker">
-              Version
-            </p>
+            <p className="kicker">Version</p>
             <p className="settings-meta-value">1.0.0</p>
           </CardBody>
         </Card>
         <Card>
           <CardBody>
-            <p className="kicker">
-              Theme
-            </p>
+            <p className="kicker">Theme</p>
             <p className="settings-meta-status">
               <span
                 className={cx(
@@ -182,9 +168,7 @@ const Settings: React.FC = () => {
         </Card>
         <Card>
           <CardBody>
-            <p className="kicker">
-              Status
-            </p>
+            <p className="kicker">Status</p>
             <p className="settings-meta-status">
               <span className="tone-dot tone-dot--ready" />
               Ready

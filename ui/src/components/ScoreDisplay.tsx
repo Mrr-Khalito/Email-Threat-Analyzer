@@ -128,7 +128,7 @@ const ScoreDisplay: React.FC<Props> = ({
           <div>
             <p className="kicker">Threat score</p>
             <p className="panel-description">
-              Overall risk from the backend analysis
+              Overall risk from Analysis. View the breakdown for more details.
             </p>
           </div>
           <Badge tone={tone}>{label}</Badge>

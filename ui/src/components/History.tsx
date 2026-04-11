@@ -49,12 +49,8 @@ function HistoryCard({
       <CardHeader>
         <div className="history-card-head">
           <div>
-            <p className="kicker">
-              Analyzed
-            </p>
-            <p className="history-date">
-              {formatDate(result.analyzed_at)}
-            </p>
+            <p className="kicker">Analyzed</p>
+            <p className="history-date">{formatDate(result.analyzed_at)}</p>
           </div>
           <Badge tone={tone}>{result.verdict.label}</Badge>
         </div>
@@ -62,9 +58,7 @@ function HistoryCard({
       <CardBody className="history-card-body">
         <div className="history-score-row">
           <div>
-            <p className="kicker">
-              Risk score
-            </p>
+            <p className="kicker">Risk score</p>
             <p
               className={cx(
                 "history-score-value",
@@ -72,43 +66,39 @@ function HistoryCard({
               )}
             >
               {result.verdict.score}
-              <span className="history-score-denom">
-                /100
-              </span>
+              <span className="history-score-denom"></span>
             </p>
           </div>
         </div>
 
         <div className="history-meta">
           <div>
-            <p className="kicker">
-              Subject
-            </p>
-            <p
-              className="history-subject"
-              title={result.message.subject || ""}
-            >
+            <p className="kicker">Subject</p>
+            <p className="history-subject" title={result.message.subject || ""}>
               {result.message.subject || "(no subject)"}
             </p>
           </div>
           <div>
-            <p className="kicker">
-              From
-            </p>
-            <p
-              className="history-from"
-              title={result.message.from || ""}
-            >
+            <p className="kicker">From</p>
+            <p className="history-from" title={result.message.from || ""}>
               {result.message.from || "(unknown)"}
             </p>
           </div>
         </div>
 
         <div className="history-actions">
-          <Button variant="secondary" className="btn-fill btn-action" onClick={onView}>
+          <Button
+            variant="secondary"
+            className="btn-fill btn-action"
+            onClick={onView}
+          >
             View
           </Button>
-          <Button variant="destructive" className="btn-fill btn-destructive-action" onClick={onDelete}>
+          <Button
+            variant="destructive"
+            className="btn-fill btn-destructive-action"
+            onClick={onDelete}
+          >
             Delete
           </Button>
         </div>
@@ -147,7 +137,11 @@ const History: React.FC = () => {
         description={`${items.length} ${items.length === 1 ? "analysis" : "analyses"} saved locally.`}
         action={
           items.length > 0 ? (
-            <Button variant="destructive" className="btn-destructive-action" onClick={() => setClearConfirm(true)}>
+            <Button
+              variant="destructive"
+              className="btn-destructive-action"
+              onClick={() => setClearConfirm(true)}
+            >
               Clear all
             </Button>
           ) : null
@@ -178,9 +172,7 @@ const History: React.FC = () => {
 
               {deleteConfirm === result.analysis_id ? (
                 <div className="history-overlay">
-                  <p className="history-overlay-title">
-                    Delete this analysis?
-                  </p>
+                  <p className="history-overlay-title">Delete this analysis?</p>
                   <div className="history-overlay-actions">
                     <Button
                       variant="destructive"
@@ -206,10 +198,7 @@ const History: React.FC = () => {
 
       {items.length > 0 ? (
         <div className="history-footer">
-          <Button
-            variant="secondary"
-            onClick={() => setClearConfirm(true)}
-          >
+          <Button variant="secondary" onClick={() => setClearConfirm(true)}>
             Manage history
           </Button>
         </div>
@@ -219,9 +208,7 @@ const History: React.FC = () => {
         <div className="modal-overlay">
           <Card className="history-clear-modal">
             <CardHeader>
-              <h3 className="history-clear-title">
-                Clear all history?
-              </h3>
+              <h3 className="history-clear-title">Clear all history?</h3>
               <p className="history-clear-text">
                 This permanently removes all saved analyses from this browser.
               </p>

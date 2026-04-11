@@ -83,20 +83,11 @@ export function SectionHeader({
   className?: string;
 }) {
   return (
-    <div
-      className={cx(
-        "section-header",
-        className,
-      )}
-    >
+    <div className={cx("section-header", className)}>
       <div className="section-header-copy">
-        <h2 className="section-header-title">
-          {title}
-        </h2>
+        <h2 className="section-header-title">{title}</h2>
         {description ? (
-          <p className="section-header-description">
-            {description}
-          </p>
+          <p className="section-header-description">{description}</p>
         ) : null}
       </div>
       {action ? <div className="section-header-action">{action}</div> : null}
@@ -133,15 +124,7 @@ export function Badge({
   };
 
   return (
-    <span
-      className={cx(
-        "ui-badge",
-        tones[tone],
-        className,
-      )}
-    >
-      {children}
-    </span>
+    <span className={cx("ui-badge", tones[tone], className)}>{children}</span>
   );
 }
 
@@ -158,15 +141,9 @@ export function EmptyState({
 }) {
   return (
     <div className="empty-state">
-      <div className="empty-state__icon">
-        {icon}
-      </div>
-      <h3 className="empty-state__title">
-        {title}
-      </h3>
-      <p className="empty-state__description">
-        {description}
-      </p>
+      <div className="empty-state__icon">{icon}</div>
+      <h3 className="empty-state__title">{title}</h3>
+      <p className="empty-state__description">{description}</p>
       {action ? <div className="empty-state__action">{action}</div> : null}
     </div>
   );

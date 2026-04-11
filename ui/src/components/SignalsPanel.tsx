@@ -38,14 +38,10 @@ type Signal = {
 const SignalItem: React.FC<{ signal: Signal }> = ({ signal }) => (
   <div className="signal-item">
     <div className="signal-main">
-      <div className="signal-icon">
-        {signal.icon}
-      </div>
+      <div className="signal-icon">{signal.icon}</div>
       <div className="signal-content">
         <div className="signal-head">
-          <h4 className="signal-title">
-            {signal.title}
-          </h4>
+          <h4 className="signal-title">{signal.title}</h4>
           <Badge
             tone={
               signal.tone === "warning"
@@ -59,7 +55,9 @@ const SignalItem: React.FC<{ signal: Signal }> = ({ signal }) => (
           </Badge>
         </div>
         <p className="signal-text">{signal.description}</p>
-        {signal.extra ? <div className="signal-extra">{signal.extra}</div> : null}
+        {signal.extra ? (
+          <div className="signal-extra">{signal.extra}</div>
+        ) : null}
       </div>
     </div>
   </div>
@@ -157,9 +155,7 @@ const SignalsPanel: React.FC<Props> = ({
       <CardHeader>
         <div className="signals-header">
           <div>
-            <h3 className="panel-title signals-title">
-              Detailed signals
-            </h3>
+            <h3 className="panel-title signals-title">Detailed signals</h3>
             <p className="panel-description">
               High-signal indicators extracted from the email body and headers.
             </p>

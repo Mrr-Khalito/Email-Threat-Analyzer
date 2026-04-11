@@ -16,22 +16,18 @@ const Sidebar: React.FC = () => {
     <aside className="app-sidebar sidebar-shell">
       <div className="sidebar-top">
         <div className="sidebar-brand">
-        <div className="sidebar-logo">
-          <img 
-            src="/logo.png"
-            alt="MGAI Logo"
-            width={40}
-            height={40}
-            className="sidebar-logo-img"
-          />
-        </div>
+          <div className="sidebar-logo">
+            <img
+              src="/logo.png"
+              alt="MGAI Logo"
+              width={40}
+              height={40}
+              className="sidebar-logo-img"
+            />
+          </div>
           <div className="sidebar-brand-copy">
-            <div className="kicker">
-              Mail
-            </div>
-            <div className="sidebar-brand-title">
-              Guard AI
-            </div>
+            <div className="kicker">Mail</div>
+            <div className="sidebar-brand-title">Guard AI</div>
           </div>
         </div>
         <div className="sidebar-theme-mobile">
@@ -48,10 +44,7 @@ const Sidebar: React.FC = () => {
                 key={item.id}
                 variant="ghost"
                 onClick={() => setCurrentView(item.id)}
-                className={cx(
-                  "sidebar-nav-btn",
-                  active && "is-active",
-                )}
+                className={cx("sidebar-nav-btn", active && "is-active")}
               >
                 <span className="sidebar-nav-icon" aria-hidden="true">
                   {item.icon}
@@ -65,9 +58,7 @@ const Sidebar: React.FC = () => {
 
       <div className="sidebar-footer">
         <div className="sidebar-footer-copy">
-          <p className="kicker">
-            Appearance
-          </p>
+          <p className="kicker">Appearance</p>
           <p className="sidebar-footer-note">Theme preference</p>
         </div>
         <ThemeToggle />

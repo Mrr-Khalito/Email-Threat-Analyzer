@@ -451,16 +451,10 @@ function DashboardView() {
         hasResult={Boolean(result)}
       />
 
-      {loading ? (
-        <LoadingState label="Analyzing email against the backend" />
-      ) : null}
+      {loading ? <LoadingState label="Analyzing email" /> : null}
 
       {errorMessage ? (
-        <div
-          className="alert-danger"
-          role="alert"
-          aria-live="polite"
-        >
+        <div className="alert-danger" role="alert" aria-live="polite">
           {errorMessage}
         </div>
       ) : null}
@@ -494,7 +488,6 @@ function DashboardView() {
           <div className="full-span">
             <SuspiciousLinks key={linksResetKey} links={links} />
           </div>
-
         </div>
       ) : (
         <EmptyState

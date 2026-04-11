@@ -33,10 +33,7 @@ const Toggle: React.FC<Props> = ({
         if (!disabled) onChange(!checked);
       }}
       disabled={disabled}
-      className={cx(
-        "toggle-switch",
-        checked && "is-on",
-      )}
+      className={cx("toggle-switch", checked && "is-on")}
     >
       <span aria-hidden="true" className="toggle-knob" />
     </button>
@@ -47,10 +44,7 @@ const Toggle: React.FC<Props> = ({
   return (
     <div className="toggle-row">
       <div className="toggle-copy">
-        <label
-          htmlFor={id}
-          className="toggle-label"
-        >
+        <label htmlFor={id} className="toggle-label">
           {label}
         </label>
         {description ? (
