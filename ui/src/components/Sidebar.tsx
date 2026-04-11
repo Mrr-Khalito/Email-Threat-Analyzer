@@ -16,15 +16,21 @@ const Sidebar: React.FC = () => {
     <aside className="app-sidebar sidebar-shell">
       <div className="sidebar-top">
         <div className="sidebar-brand">
-          <div className="sidebar-logo">
-            <span className="sidebar-logo-text">ETA</span>
-          </div>
+        <div className="sidebar-logo">
+          <img 
+            src="/logo.png"
+            alt="MGAI Logo"
+            width={40}
+            height={40}
+            className="sidebar-logo-img"
+          />
+        </div>
           <div className="sidebar-brand-copy">
             <div className="kicker">
-              Email
+              Mail
             </div>
             <div className="sidebar-brand-title">
-              Threat Analyzer
+              Guard AI
             </div>
           </div>
         </div>

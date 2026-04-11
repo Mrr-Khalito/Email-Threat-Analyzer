@@ -15,7 +15,7 @@ type ThemeContextValue = {
   toggleTheme: () => void;
 };
 
-const STORAGE_KEY = "eta_theme";
+const STORAGE_KEY = "mgai_theme";
 const ThemeContext = createContext<ThemeContextValue | undefined>(undefined);
 
 function applyThemeClass(theme: Theme) {

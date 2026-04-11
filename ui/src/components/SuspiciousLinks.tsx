@@ -426,6 +426,7 @@ export default function SuspiciousLinks({ links }: Props) {
                     <>
                       <Button
                         variant="secondary"
+                        className="btn-action"
                         onClick={() => selected && handleCopy(selected.url)}
                       >
                         Copy
@@ -443,6 +444,7 @@ export default function SuspiciousLinks({ links }: Props) {
                       </Button>
                       <Button
                         variant="destructive"
+                        className="btn-destructive-action"
                         onClick={primaryModalAction}
                       >
                         Open anyway

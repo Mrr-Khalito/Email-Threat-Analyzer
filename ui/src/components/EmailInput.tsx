@@ -171,6 +171,7 @@ const EmailInput: React.FC<Props> = ({
             <Button
               type="button"
               variant="secondary"
+              className="btn-action"
               onClick={() => fileInputRef.current?.click()}
             >
               Choose file
@@ -202,9 +203,9 @@ const EmailInput: React.FC<Props> = ({
             <Button
               type="button"
               variant="secondary"
+              className="btn-download-green"
               onClick={onDownload}
               disabled={!hasResult}
-              className="btn-download"
             >
               Download JSON
             </Button>

@@ -257,14 +257,15 @@
 
   /* Sidebar navigation layout and branding. */
   .sidebar-logo {
-    display: grid;
-    width: 2.4rem;
-    height: 2.4rem;
-    place-items: center;
-    border-radius: 1rem;
-    border: 1px solid hsl(var(--line));
-    background: color-mix(in srgb, hsl(var(--primary)) 16%, transparent);
-    color: hsl(var(--primary));
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .sidebar-logo-img {
+    height: 32px;
+    width: 32px;
+    object-fit: contain;
   }
 
   /* Sidebar navigation layout and branding. */
@@ -835,6 +836,90 @@
     transform: translateY(0);
     box-shadow:
       0 1px 4px color-mix(in srgb, hsl(149 56% 44%) 12%, transparent),
+      inset 0 1px 0 color-mix(in srgb, white 12%, transparent) !important;
+  }
+
+  /* Styled action buttons for Choose file, View, Proceed, Details etc. */
+  .btn-action {
+    border-color: transparent !important;
+    background:
+      linear-gradient(135deg,
+        hsl(193 95% 62%) 0%,
+        hsl(188 94% 53%) 100%) !important;
+    color: white !important;
+    box-shadow: 
+      0 2px 8px color-mix(in srgb, hsl(188 94% 43%) 16%, transparent),
+      inset 0 1px 0 color-mix(in srgb, white 12%, transparent) !important;
+  }
+
+  .btn-action:hover:not(:disabled) {
+    background: linear-gradient(135deg, hsl(193 100% 58%) 0%, hsl(188 98% 48%) 100%) !important;
+    box-shadow:
+      0 4px 12px color-mix(in srgb, hsl(188 94% 43%) 24%, transparent),
+      inset 0 1px 0 color-mix(in srgb, white 12%, transparent) !important;
+    transform: translateY(-1px);
+  }
+
+  .btn-action:active:not(:disabled) {
+    transform: translateY(0);
+    box-shadow:
+      0 1px 4px color-mix(in srgb, hsl(188 94% 43%) 16%, transparent),
+      inset 0 1px 0 color-mix(in srgb, white 12%, transparent) !important;
+  }
+
+  /* Green action button for Download JSON */
+  .btn-download-green {
+    border-color: transparent !important;
+    background:
+      linear-gradient(135deg,
+        hsl(149 56% 52%) 0%,
+        hsl(149 56% 44%) 100%) !important;
+    color: white !important;
+    box-shadow: 
+      0 2px 8px color-mix(in srgb, hsl(149 56% 44%) 20%, transparent),
+      inset 0 1px 0 color-mix(in srgb, white 12%, transparent) !important;
+  }
+
+  .btn-download-green:hover:not(:disabled) {
+    background: linear-gradient(135deg, hsl(149 56% 58%) 0%, hsl(149 56% 50%) 100%) !important;
+    box-shadow:
+      0 4px 12px color-mix(in srgb, hsl(149 56% 44%) 28%, transparent),
+      inset 0 1px 0 color-mix(in srgb, white 12%, transparent) !important;
+    transform: translateY(-1px);
+  }
+
+  .btn-download-green:active:not(:disabled) {
+    transform: translateY(0);
+    box-shadow:
+      0 1px 4px color-mix(in srgb, hsl(149 56% 44%) 20%, transparent),
+      inset 0 1px 0 color-mix(in srgb, white 12%, transparent) !important;
+  }
+
+  /* Destructive action buttons for Delete and Clear actions */
+  .btn-destructive-action {
+    border-color: transparent !important;
+    background:
+      linear-gradient(135deg,
+        hsl(0 84% 60%) 0%,
+        hsl(0 80% 52%) 100%) !important;
+    color: white !important;
+    box-shadow: 
+      0 2px 8px color-mix(in srgb, hsl(0 84% 60%) 20%, transparent),
+      inset 0 1px 0 color-mix(in srgb, white 12%, transparent) !important;
+  }
+
+  .btn-destructive-action:hover:not(:disabled) {
+    background: linear-gradient(135deg, hsl(0 84% 66%) 0%, hsl(0 80% 58%) 100%) !important;
+    box-shadow:
+      0 4px 12px color-mix(in srgb, hsl(0 84% 60%) 28%, transparent),
+      inset 0 1px 0 color-mix(in srgb, white 12%, transparent) !important;
+    transform: translateY(-1px);
+  }
+
+  .btn-destructive-action:active:not(:disabled) {
+    transform: translateY(0);
+    box-shadow:
+      0 1px 4px color-mix(in srgb, hsl(0 84% 60%) 20%, transparent),
       inset 0 1px 0 color-mix(in srgb, white 12%, transparent) !important;
   }
 

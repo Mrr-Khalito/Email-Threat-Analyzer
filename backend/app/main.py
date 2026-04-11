@@ -57,7 +57,7 @@ ALLOWED_ORIGINS = [
 if not ALLOWED_ORIGINS:
     ALLOWED_ORIGINS = ["*"]
 
-API_TITLE = os.getenv("API_TITLE", "Email Threat Analyzer API")
+API_TITLE = os.getenv("API_TITLE", "MailGuardAI API")
 API_VERSION = os.getenv("API_VERSION", "1.0.0")
 
 # ---------------------------------------------------------------------
@@ -233,7 +233,7 @@ async def _extract_email_text_from_upload(file: UploadFile) -> str:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info("Starting Email Threat Analyzer backend...")
+    logger.info("Starting MailGuardAI backend...")
 
     app.state.distilbert_model = None
     app.state.model_ready = False
@@ -262,7 +262,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
-        logger.info("Shutting down Email Threat Analyzer backend...")
+        logger.info("Shutting down MailGuardAI backend...")
 
         task = getattr(app.state, "model_task", None)
         if task is not None and not task.done():
@@ -303,7 +303,7 @@ app.add_middleware(
 
 @app.get("/")
 async def root() -> Dict[str, str]:
-    return {"message": "Email Threat Analyzer API is running"}
+    return {"message": "MailGuardAI API is running"}
 
 
 @app.get("/health")

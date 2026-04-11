@@ -89,8 +89,8 @@ type AppContextType = {
 
 const AppContext = createContext<AppContextType | undefined>(undefined);
 
-const HISTORY_KEY = "eta_history_v1";
-const SETTINGS_KEY = "eta_settings_v1";
+const HISTORY_KEY = "mgai_history_v1";
+const SETTINGS_KEY = "mgai_settings_v1";
 const DEFAULT_SETTINGS: AppSettings = {
   autoSave: true,
   maxHistoryItems: 50,

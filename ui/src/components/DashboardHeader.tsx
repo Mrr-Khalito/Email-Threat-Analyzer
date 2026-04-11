@@ -26,7 +26,7 @@ const DashboardHeader: React.FC<Props> = ({ verdictLabel, riskScore }) => {
       <CardBody className="dash-head-body">
         <div className="dash-head-copy">
           <p className="kicker">Dashboard</p>
-          <h1 className="dash-head-title">Email Threat Analyzer</h1>
+          <h1 className="dash-head-title">MailGuardAI</h1>
           <p className="dash-head-subtitle">
             Paste an email or upload an .eml file to analyze threats, view risk
             scores, and get recommended actions.

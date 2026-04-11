@@ -105,10 +105,10 @@ function HistoryCard({
         </div>
 
         <div className="history-actions">
-          <Button variant="secondary" className="btn-fill" onClick={onView}>
+          <Button variant="secondary" className="btn-fill btn-action" onClick={onView}>
             View
           </Button>
-          <Button variant="destructive" onClick={onDelete}>
+          <Button variant="destructive" className="btn-fill btn-destructive-action" onClick={onDelete}>
             Delete
           </Button>
         </div>
@@ -147,7 +147,7 @@ const History: React.FC = () => {
         description={`${items.length} ${items.length === 1 ? "analysis" : "analyses"} saved locally.`}
         action={
           items.length > 0 ? (
-            <Button variant="destructive" onClick={() => setClearConfirm(true)}>
+            <Button variant="destructive" className="btn-destructive-action" onClick={() => setClearConfirm(true)}>
               Clear all
             </Button>
           ) : null
@@ -184,7 +184,7 @@ const History: React.FC = () => {
                   <div className="history-overlay-actions">
                     <Button
                       variant="destructive"
-                      className="btn-fill"
+                      className="btn-fill btn-destructive-action"
                       onClick={() => handleDeleteClick(result.analysis_id)}
                     >
                       Delete

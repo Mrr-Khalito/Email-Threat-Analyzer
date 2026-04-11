@@ -1,4 +1,4 @@
-AI-Powered Email Threat Analyzer.
+AI-Powered MailGuardAI.
 ================================
 phishing-analyzer/
 ├── frontend/

@@ -109,6 +109,7 @@ const Settings: React.FC = () => {
                 </div>
                 <Button
                   variant="destructive"
+                  className="btn-destructive-action"
                   onClick={() => setShowClearConfirm(true)}
                 >
                   Clear all
@@ -124,7 +125,7 @@ const Settings: React.FC = () => {
                   <div className="settings-confirm-actions">
                     <Button
                       variant="destructive"
-                      className="btn-fill"
+                      className="btn-fill btn-destructive-action"
                       onClick={handleClearHistory}
                     >
                       Delete all
@@ -151,7 +152,7 @@ const Settings: React.FC = () => {
               Application
             </p>
             <p className="settings-meta-value">
-              Email Threat Analyzer
+              MailGuardAI
             </p>
           </CardBody>
         </Card>
