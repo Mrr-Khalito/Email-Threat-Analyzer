@@ -494,12 +494,12 @@
   /* Shared card primitive used across dashboard panels. */
   .ui-card-header {
     border-bottom: 1px solid color-mix(in srgb, hsl(var(--line)) 86%, transparent);
-    padding: 0.75rem 0.9rem;
+    padding: 0.75rem 0.75rem;
   }
 
   /* Shared card primitive used across dashboard panels. */
   .ui-card-body {
-    padding: 0.8rem 0.9rem;
+    padding: 0.8rem 0.75rem;
   }
 
   /* Shared button primitive and interaction states. */
@@ -2021,7 +2021,7 @@
   /* History cards, overlays, and history management dialogs. */
   .history-grid {
     display: grid;
-    gap: 0.7rem;
+    gap: 0.6rem;
   }
 
   /* History cards, overlays, and history management dialogs. */
@@ -2052,7 +2052,7 @@
   /* History cards, overlays, and history management dialogs. */
   .history-card-body {
     display: grid;
-    gap: 0.7rem;
+    gap: 0.6rem;
   }
 
   /* History cards, overlays, and history management dialogs. */
@@ -2108,7 +2108,7 @@
   /* History cards, overlays, and history management dialogs. */
   .history-meta {
     display: grid;
-    gap: 0.55rem;
+    gap: 0.5rem;
   }
 
   /* History cards, overlays, and history management dialogs. */
@@ -2137,8 +2137,9 @@
   /* History cards, overlays, and history management dialogs. */
   .history-actions {
     display: flex;
-    gap: 0.5rem;
+    gap: 0.4rem;
     padding-top: 0.25rem;
+    width: 100%;
   }
 
   /* Bullet list of technical reasons for flagged links. */
@@ -2280,7 +2281,7 @@
     /* Add extra horizontal breathing room inside cards on larger screens. */
     .ui-card-header,
     .ui-card-body {
-      padding-inline: 1rem;
+      padding-inline: 0.85rem;
     }
 
     /* Supporting metadata tiles shown under the input panel. */
