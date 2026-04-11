@@ -162,7 +162,7 @@ const ScoreDisplay: React.FC<Props> = ({
                   <div className={cx("score-center-value", colors.text)}>
                     {s}
                   </div>
-                  <div className="score-denominator">/100</div>
+                  <div className="score-center-label">Risk score</div>
                 </div>
               </div>
             </div>

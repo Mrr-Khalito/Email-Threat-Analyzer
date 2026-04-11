@@ -204,6 +204,7 @@ const EmailInput: React.FC<Props> = ({
               variant="secondary"
               onClick={onDownload}
               disabled={!hasResult}
+              className="btn-download"
             >
               Download JSON
             </Button>
