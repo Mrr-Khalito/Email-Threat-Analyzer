@@ -16,7 +16,7 @@ import {
 } from "./context/AppContext";
 import { ThemeProvider } from "./context/ThemeContext";
 
-const DEFAULT_TIMEOUT_MS = 30_000;
+const DEFAULT_TIMEOUT_MS = 120_000; // 120s to allow large files with many URLs to complete
 
 function normalizeBaseUrl(value?: string): string {
   if (!value) return "";

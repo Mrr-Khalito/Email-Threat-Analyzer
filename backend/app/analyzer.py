@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import ipaddress
 import io
@@ -46,7 +47,11 @@ from app.utils import (
     try_decode_qr_from_image_bytes,
 )
 
-from app.url_analysis import analyze_url_live, explain_url_analysis
+from app.url_analysis import (
+    analyze_url_live,
+    analyze_urls_concurrent,
+    explain_url_analysis,
+)
 
 try:
     from PIL import Image, ImageOps
@@ -100,7 +105,9 @@ def _load_analyze_config() -> Dict[str, Any]:
     )
     missing = [key for key in required_keys if key not in data]
     if missing:
-        raise KeyError(f"Missing required analysis_profile.json keys: {', '.join(missing)}")
+        raise KeyError(
+            f"Missing required analysis_profile.json keys: {', '.join(missing)}"
+        )
 
     return data
 
@@ -540,7 +547,8 @@ def _parse_message(email_text: Any) -> Message:
 
 def _safe_get_content(part: Message) -> Optional[str]:
     try:
-        payload = part.get_content()
+        # type: ignore - Message.get_content() exists at runtime but not in type stubs
+        payload = part.get_content()  # type: ignore[attr-defined]
     except Exception:
         payload = None
 
@@ -1343,7 +1351,14 @@ def enrich_links(
             signal = _safe_lower(item.get("signal"))
             if signal and signal not in reasons:
                 reasons.append(signal)
-            if signal in {"blacklisted_domain", "non_public_ip", "ip_literal", "mixed_scripts", "lookalike", "credential_capture_form"}:
+            if signal in {
+                "blacklisted_domain",
+                "non_public_ip",
+                "ip_literal",
+                "mixed_scripts",
+                "lookalike",
+                "credential_capture_form",
+            }:
                 tag = signal if signal != "blacklisted_domain" else "blacklisted"
                 if tag not in tags:
                     tags.append(tag)
@@ -1378,6 +1393,146 @@ def enrich_links(
     return enriched
 
 
+async def enrich_links_async(
+    links: List[str], sender_brand: Optional[str] = None
+) -> List[Dict[str, Any]]:
+
+    if not links:
+        return []
+
+    # Limit to max number of links to analyze
+    links_to_process = (links or [])[:MAX_SUGGESTION_INPUT_LINKS]
+    if not links_to_process:
+        return []
+
+    # Perform concurrent URL analysis with deduplication and per-URL timeout
+    logger.debug(
+        "Starting concurrent analysis of %d URLs (max10s per URL, max 10 concurrent)",
+        len(links_to_process),
+    )
+    live_analyses = await analyze_urls_concurrent(
+        links_to_process,
+        sender_brand=sender_brand,
+        max_concurrent=5,
+        per_url_timeout_seconds=5.0,
+    )
+
+    # Create a map of normalized URL -> analysis result for quick lookup
+    live_analysis_map: Dict[str, Dict[str, Any]] = {}
+    for idx, url in enumerate(links_to_process):
+        if idx < len(live_analyses):
+            result = live_analyses[idx]
+            normalized = result.get("normalized_url", "")
+            if normalized:
+                live_analysis_map[normalized] = result
+
+    # Now enrich each link with static and live analysis
+    enriched: List[Dict[str, Any]] = []
+    for url in links_to_process:
+        domain = get_domain(url)
+        tags: List[str] = []
+        reasons: List[str] = []
+
+        # Static analysis (fast, doesn't need network)
+        if is_plain_http(url):
+            tags.append("http")
+            reasons.append("plain_http")
+        if is_ip_url(url):
+            tags.append("ip")
+            reasons.append("ip_address")
+        if is_shortener(url):
+            tags.append("short")
+            reasons.append("shortener")
+        if has_suspicious_tld(url):
+            tags.append("suspicious_tld")
+            reasons.append("suspicious_tld")
+        if is_blacklisted_domain(url):
+            tags.append("blacklisted")
+            reasons.append("blacklisted")
+
+        try:
+            det = detect_suspicious_domain(url, sender_brand) if sender_brand else {}
+            for t in det.get("tags", []) or []:
+                if t not in tags:
+                    tags.append(t)
+            for r in det.get("reasons", []) or []:
+                if r not in reasons:
+                    reasons.append(r)
+        except Exception:
+            det = {}
+
+        phishing_tags, phishing_reasons = _detect_phishing_style_url(url)
+        for t in phishing_tags:
+            if t not in tags:
+                tags.append(t)
+        for r in phishing_reasons:
+            if r not in reasons:
+                reasons.append(r)
+
+        # Get live analysis result (already analyzed concurrently above)
+        from app.utils import normalize_url
+
+        normalized_url = normalize_url(url or "")
+        live_analysis = live_analysis_map.get(normalized_url, {})
+
+        # If not found in map, try to analyze individually (shouldn't happen normally)
+        if not live_analysis:
+            live_analysis = analyze_url_live(url, sender_brand=sender_brand)
+
+        live_evidence = live_analysis.get("evidence", []) or []
+        live_verdict = _safe_lower(live_analysis.get("verdict"))
+        live_summary = _safe_str(live_analysis.get("summary") or "")
+
+        for item in live_evidence:
+            if not isinstance(item, dict):
+                continue
+            signal = _safe_lower(item.get("signal"))
+            if signal and signal not in reasons:
+                reasons.append(signal)
+            if signal in {
+                "blacklisted_domain",
+                "non_public_ip",
+                "ip_literal",
+                "mixed_scripts",
+                "lookalike",
+                "credential_capture_form",
+            }:
+                tag = signal if signal != "blacklisted_domain" else "blacklisted"
+                if tag not in tags:
+                    tags.append(tag)
+        if live_verdict in {"suspicious", "malicious"}:
+            for tag in ("live_analysis", live_verdict):
+                if tag not in tags:
+                    tags.append(tag)
+        if live_summary:
+            reasons.append(live_summary)
+
+        whitelisted = False
+        try:
+            if domain and is_domain_whitelisted(domain):
+                whitelisted = True
+                tags = [t for t in tags if t != "blacklisted"]
+                if "whitelisted_domain" not in reasons:
+                    reasons.append("whitelisted_domain")
+        except Exception:
+            pass
+
+        enriched.append(
+            {
+                "url": url,
+                "domain": domain,
+                "tags": _unique_preserve(tags),
+                "reasons": _unique_preserve(reasons),
+                "whitelisted": whitelisted,
+                "analysis": live_analysis,
+                "analysis_explanation": explain_url_analysis(live_analysis),
+            }
+        )
+
+    logger.debug("Completed concurrent analysis of %d URLs", len(enriched))
+    return enriched
+
+
 def compute_link_risks(
     enriched_links: List[Dict[str, Any]], domain_check: Optional[Dict[str, Any]] = None
 ) -> List[Dict[str, Any]]:
@@ -1398,7 +1553,9 @@ def compute_link_risks(
         tags = [_safe_lower(t) for t in (entry.get("tags") or [])]
         reasons = [_safe_lower(r) for r in (entry.get("reasons") or [])]
         whitelisted = bool(entry.get("whitelisted"))
-        analysis = entry.get("analysis") if isinstance(entry.get("analysis"), dict) else {}
+        analysis = entry.get("analysis")
+        if not isinstance(analysis, dict):
+            analysis = {}
         live_score = _coerce_int(analysis.get("risk_score", 0), 0)
         live_verdict = _safe_lower(analysis.get("verdict"))
         live_status = _safe_lower(analysis.get("analysis_status"))
@@ -1431,7 +1588,8 @@ def compute_link_risks(
             if not item or item in seen:
                 continue
             seen.add(item)
-            total += weak_weights.get(item, TAG_WEIGHTS.get(item, 8))
+            weight = weak_weights.get(item) or TAG_WEIGHTS.get(item, 8) or 8
+            total += int(weight) if isinstance(weight, (int, float)) else 8
 
         if live_score > 0:
             total = max(total, live_score)
@@ -1442,24 +1600,27 @@ def compute_link_risks(
         elif live_status in {"network_error", "redirect_limit", "error"}:
             total = max(total, min(total, 35))
 
-        explicit_high_risk = any(
-            item
-            in {
-                "blacklisted",
-                "blacklist",
-                "homograph",
-                "impersonation",
-                "brand_impostor",
-                "brand_mismatch",
-                "suspicious_domain",
-                "brand_squat",
-                "brand_impersonation",
-                "credential_lure",
-                "phishing_bait",
-                "live_analysis",
-            }
-            for item in tags + reasons
-        ) or live_verdict == "malicious"
+        explicit_high_risk = (
+            any(
+                item
+                in {
+                    "blacklisted",
+                    "blacklist",
+                    "homograph",
+                    "impersonation",
+                    "brand_impostor",
+                    "brand_mismatch",
+                    "suspicious_domain",
+                    "brand_squat",
+                    "brand_impersonation",
+                    "credential_lure",
+                    "phishing_bait",
+                    "live_analysis",
+                }
+                for item in tags + reasons
+            )
+            or live_verdict == "malicious"
+        )
 
         if whitelisted and total < 60 and live_verdict != "malicious":
             total = max(0, total - 20)
@@ -1470,10 +1631,22 @@ def compute_link_risks(
         )
         if live_verdict == "safe" and risk_score < 35 and not explicit_high_risk:
             is_suspicious = False
-        verdict = "malicious" if live_verdict == "malicious" or risk_score >= 70 else ("suspicious" if is_suspicious else "benign")
-        explanation = list(entry.get("analysis_explanation") or explain_url_analysis(analysis))
+        verdict = (
+            "malicious"
+            if live_verdict == "malicious" or risk_score >= 70
+            else ("suspicious" if is_suspicious else "benign")
+        )
+        explanation_from_entry = entry.get("analysis_explanation")
+        if isinstance(explanation_from_entry, list):
+            explanation = list(explanation_from_entry)
+        else:
+            explanation = (
+                explain_url_analysis(analysis) if isinstance(analysis, dict) else []
+            )
         if verdict != "benign":
-            explanation.append(f"Computed link verdict: {verdict} (risk score {risk_score}).")
+            explanation.append(
+                f"Computed link verdict: {verdict} (risk score {risk_score})."
+            )
             signal_list = _unique_str_list(tags + reasons)
             if signal_list:
                 explanation.append("Key signals: " + ", ".join(signal_list[:5]))
@@ -1489,12 +1662,28 @@ def compute_link_risks(
                 "verdict": verdict,
                 "analysis": analysis,
                 "analysis_status": live_status,
-                "final_url": analysis.get("final_url") or url,
-                "redirect_count": analysis.get("redirect_count", 0),
-                "status_code": analysis.get("status_code"),
-                "content_type": analysis.get("content_type"),
-                "summary": analysis.get("summary"),
-                "evidence": analysis.get("evidence", []),
+                "final_url": (
+                    (analysis.get("final_url") or url)
+                    if isinstance(analysis, dict)
+                    else url
+                ),
+                "redirect_count": (
+                    analysis.get("redirect_count", 0)
+                    if isinstance(analysis, dict)
+                    else 0
+                ),
+                "status_code": (
+                    analysis.get("status_code") if isinstance(analysis, dict) else None
+                ),
+                "content_type": (
+                    analysis.get("content_type") if isinstance(analysis, dict) else None
+                ),
+                "summary": (
+                    analysis.get("summary") if isinstance(analysis, dict) else None
+                ),
+                "evidence": (
+                    analysis.get("evidence", []) if isinstance(analysis, dict) else []
+                ),
                 "analysis_explanation": explanation,
             }
         )
@@ -1504,7 +1693,6 @@ def compute_link_risks(
 
 
 def _build_link_analysis_block(
-
     observed_links: List[str],
     link_risks: List[Dict[str, Any]],
     decoded_qr_payloads: List[str],
@@ -2059,7 +2247,16 @@ def _build_debug_block(
     }
 
 
-def analyze_email(email_text: Any, include_ai_debug: bool = False) -> Dict[str, Any]:
+def _compute_ai_prediction_threadsafe(
+    email_text: str, include_debug: bool = False
+) -> Dict[str, Any]:
+    """Wrapper for compute_ai_prediction to be called from thread pool."""
+    return compute_ai_prediction(email_text=email_text, include_debug=include_debug)
+
+
+async def analyze_email(
+    email_text: Any, include_ai_debug: bool = False
+) -> Dict[str, Any]:
     email_text = email_text or ""
     analysis_id = str(uuid.uuid4())
     analyzed_at = _utc_now_iso()
@@ -2110,12 +2307,17 @@ def analyze_email(email_text: Any, include_ai_debug: bool = False) -> Dict[str, 
                     qr_payload_seems_phishy(p) for p in att["qr_payloads"]
                 )
 
-    ai_prediction = compute_ai_prediction(
-        email_text=ai_text, include_debug=include_ai_debug
+    # Run blocking AI prediction in thread pool
+    loop = asyncio.get_event_loop()
+    ai_prediction = await loop.run_in_executor(
+        None,
+        _compute_ai_prediction_threadsafe,
+        ai_text,
+        include_ai_debug,
     )
 
     all_links = _collect_candidate_links(headers, body, email_text, content_analysis)
-    enriched = enrich_links(all_links, sender_brand=sender_brand)
+    enriched = await enrich_links_async(all_links, sender_brand=sender_brand)
     link_risks = compute_link_risks(enriched, {})
 
     scores = compute_composite_score(
@@ -2135,7 +2337,10 @@ def analyze_email(email_text: Any, include_ai_debug: bool = False) -> Dict[str, 
     composite_score = _coerce_int(scores.get("composite", 0))
     risk_label = str(scores.get("risk_label") or _label_from_score(composite_score))
 
-    domain_check = scores.get("domain_check", {}) or {}
+    domain_check_raw = scores.get("domain_check", {})
+    domain_check: Dict[str, Any] = (
+        domain_check_raw if isinstance(domain_check_raw, dict) else {}
+    )
     link_risks = compute_link_risks(enriched, domain_check)
     suspicious_link_entries = [x for x in link_risks if x.get("is_suspicious")]
     suspicious_link_urls = _unique_str_list(
@@ -2186,7 +2391,9 @@ def analyze_email(email_text: Any, include_ai_debug: bool = False) -> Dict[str, 
         headers.get("received") or [],
     )
 
-    suspicious_words = _unique_str_list(scores.get("matched_phrases", []) or [])
+    phrases_raw = scores.get("matched_phrases", [])
+    phrases_list: List[str] = phrases_raw if isinstance(phrases_raw, list) else []
+    suspicious_words = _unique_str_list(phrases_list or [])
     attachment_block = _build_attachment_block(attachments)
     recommendations = generate_recommendations(
         risk_score=composite_score,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import logging
 import re
@@ -663,7 +664,146 @@ def explain_url_analysis(result: Dict[str, Any]) -> List[str]:
     return parts
 
 
+async def analyze_urls_concurrent(
+    urls: List[str],
+    sender_brand: Optional[str] = None,
+    max_concurrent: int = 10,
+    per_url_timeout_seconds: float = 10.0,
+) -> List[Dict[str, Any]]:
+
+    if not urls:
+        return []
+
+    start_time = time.monotonic()
+
+    # Deduplicate URLs while preserving order
+    seen: Dict[str, int] = {}
+    unique_urls: List[str] = []
+    original_indices: List[int] = []
+
+    for idx, url in enumerate(urls):
+        norm_url = normalize_url(url or "")
+        if norm_url and norm_url not in seen:
+            seen[norm_url] = len(unique_urls)
+            unique_urls.append(url)
+            original_indices.append(idx)
+
+    if not unique_urls:
+        return []
+
+    logger.info(
+        "Starting concurrent URL analysis: %d URLs (deduplicated from %d input), "
+        "max_concurrent=%d, per_url_timeout=%.1fs",
+        len(unique_urls),
+        len(urls),
+        max_concurrent,
+        per_url_timeout_seconds,
+    )
+
+    # Analyze unique URLs concurrently with semaphore to limit concurrency
+    semaphore = asyncio.Semaphore(max_concurrent)
+    url_start_times: Dict[str, float] = {}
+
+    async def analyze_with_semaphore(url: str) -> Dict[str, Any]:
+        async with semaphore:
+            url_start = time.monotonic()
+            url_start_times[url] = url_start
+
+            # Run the blocking analysis in a thread pool with per-URL timeout
+            loop = asyncio.get_event_loop()
+            try:
+                result = await asyncio.wait_for(
+                    loop.run_in_executor(
+                        None,
+                        analyze_url_live,
+                        url,
+                        sender_brand,
+                    ),
+                    timeout=per_url_timeout_seconds,
+                )
+                elapsed = time.monotonic() - url_start
+                # Mark successful completion
+                result = dict(result) if isinstance(result, dict) else {}
+                if not result.get("analysis_status"):
+                    result["analysis_status"] = "complete"
+                logger.debug("URL analysis completed: %s in %.2fs", url, elapsed)
+                return result
+            except asyncio.TimeoutError:
+                elapsed = time.monotonic() - url_start
+                # URL analysis took too long - return partial result
+                norm_url = normalize_url(url or "")
+                logger.warning(
+                    "URL analysis timeout (%.1fs exceeded): %s [elapsed=%.2fs]",
+                    per_url_timeout_seconds,
+                    url,
+                    elapsed,
+                )
+                return {
+                    "original_url": url,
+                    "normalized_url": norm_url,
+                    "analysis_status": "timeout",
+                    "analysis_error": f"Analysis exceeded {per_url_timeout_seconds}s timeout",
+                    "risk_score": 0,
+                    "verdict": "safe",
+                    "evidence": [],
+                    "summary": "URL analysis timed out - marked as safe.",
+                }
+            except Exception as exc:
+                elapsed = time.monotonic() - url_start
+                norm_url = normalize_url(url or "")
+                logger.warning(
+                    "URL analysis exception: %s: %s [elapsed=%.2fs]", url, exc, elapsed
+                )
+                return {
+                    "original_url": url,
+                    "normalized_url": norm_url,
+                    "analysis_status": "error",
+                    "analysis_error": str(exc),
+                    "risk_score": 0,
+                    "verdict": "safe",
+                    "evidence": [],
+                    "summary": "URL analysis failed - marked as safe.",
+                }
+
+    # Execute all analyses concurrently
+    try:
+        results = await asyncio.gather(
+            *[analyze_with_semaphore(url) for url in unique_urls],
+            return_exceptions=False,
+        )
+    except Exception as exc:
+        logger.exception("Batch URL analysis failed: %s", exc)
+        # Fallback: analyze sequentially with timeouts
+        results = []
+        for url in unique_urls:
+            try:
+                result = await analyze_with_semaphore(url)
+                results.append(result)
+            except Exception:
+                results.append(
+                    {
+                        "original_url": url,
+                        "normalized_url": normalize_url(url or ""),
+                        "analysis_status": "error",
+                        "risk_score": 0,
+                        "verdict": "safe",
+                        "evidence": [],
+                        "summary": "URL analysis skipped due to system error.",
+                    }
+                )
+
+    total_time = time.monotonic() - start_time
+    logger.info(
+        "Concurrent URL analysis completed: %d URLs analyzed in %.2fs",
+        len(results),
+        total_time,
+    )
+
+    return results if results else []
+
+
 __all__ = [
     "analyze_url_live",
     "explain_url_analysis",
+    "analyze_urls_concurrent",
 ]

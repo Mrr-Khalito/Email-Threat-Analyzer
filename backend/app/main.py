@@ -176,7 +176,7 @@ async def _wait_for_model_ready(app: FastAPI, timeout_seconds: int) -> None:
 
 
 async def _run_analysis(email_text: str) -> Dict[str, Any]:
-    return await asyncio.to_thread(analyze_email, email_text)
+    return await analyze_email(email_text)
 
 
 def _decode_upload_bytes(data: bytes) -> str:
