@@ -22,9 +22,7 @@ DEFAULT_DEVICE = (
     "cuda" if os.getenv("DISTILBERT_DEVICE", "").lower() == "cuda" else "cpu"
 )
 
-HF_REPO_ID = os.getenv(
-    "DISTILBERT_HF_REPO_ID", "Mrr-Khalito/email-threat-distilbert"
-)
+HF_REPO_ID = os.getenv("DISTILBERT_HF_REPO_ID", "Mrr-Khalito/email-threat-distilbert")
 
 # Read token from environment only.
 # Set either DISTILBERT_HF_TOKEN or HF_TOKEN in the shell before starting Uvicorn.
@@ -155,7 +153,9 @@ class DistilBERTModel:
             or AutoModelForSequenceClassification is None
         ):
             self.load_error = "Required ML dependencies are unavailable"
-            logger.warning("DistilBERT model cannot load because dependencies are missing")
+            logger.warning(
+                "DistilBERT model cannot load because dependencies are missing"
+            )
             return
 
         try:
@@ -163,7 +163,9 @@ class DistilBERTModel:
             self.available = True
         except Exception as exc:
             self.load_error = str(exc)
-            logger.exception("Failed to initialize DistilBERT model from Hugging Face: %s", exc)
+            logger.exception(
+                "Failed to initialize DistilBERT model from Hugging Face: %s", exc
+            )
 
     def _resolve_device(self) -> Any:
         if torch is None:
@@ -182,12 +184,24 @@ class DistilBERTModel:
         return max(32, min(int(value), 4096))
 
     def _load_model(self) -> None:
-        logger.info("Loading DistilBERT model from Hugging Face repo: %s", self.hf_repo_id)
+        logger.info(
+            "Loading DistilBERT model from Hugging Face repo: %s", self.hf_repo_id
+        )
         logger.info("Using device: %s", self.device)
 
         if not self.hf_token:
             raise RuntimeError(
                 "Missing Hugging Face token. Set DISTILBERT_HF_TOKEN or HF_TOKEN before starting the app."
+            )
+
+        if AutoTokenizer is None:
+            raise RuntimeError(
+                "AutoTokenizer is unavailable; transformers library failed to import."
+            )
+
+        if AutoModelForSequenceClassification is None:
+            raise RuntimeError(
+                "AutoModelForSequenceClassification is unavailable; transformers library failed to import."
             )
 
         tokenizer_kwargs = {
@@ -385,6 +399,9 @@ class DistilBERTModel:
         if not text:
             return []
 
+        if self.tokenizer is None:
+            return [text]
+
         stride = min(64, max(0, self.max_length // 4))
         try:
             encoding = self.tokenizer(
@@ -443,6 +460,12 @@ class DistilBERTModel:
     def _predict_chunk_probability(self, chunk_text: str) -> float:
         if torch is None:
             raise RuntimeError("PyTorch is unavailable")
+
+        if self.tokenizer is None:
+            raise RuntimeError("Tokenizer is unavailable")
+
+        if self.model is None:
+            raise RuntimeError("Model is unavailable")
 
         batch = self.tokenizer(
             chunk_text,
