@@ -19,7 +19,7 @@ from email.utils import parsedate_to_datetime
 from html import unescape
 from html.parser import HTMLParser
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 from difflib import SequenceMatcher
 
 from app.nlp_rules import (
@@ -80,6 +80,12 @@ try:
     from pypdf import PdfReader  # type: ignore
 except Exception:  # pragma: no cover - optional dependency
     PdfReader = None  # type: ignore[assignment]
+
+try:
+    from bs4 import BeautifulSoup, Comment  # type: ignore
+except Exception:  # pragma: no cover - optional dependency
+    BeautifulSoup = None  # type: ignore[assignment]
+    Comment = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -287,6 +293,62 @@ _WS_RE = re.compile(r"\s+")
 _URL_IN_TEXT_RE = re.compile(
     r"(?i)\b((?:https?://|hxxps?://|www\.)[\w\-._~:/?#\[\]@!$&'()*+,;=%]+)"
 )
+_CSS_URL_RE = re.compile(r"url\((?P<q>['\"]?)(?P<url>[^)\"']+)(?P=q)\)", re.IGNORECASE)
+_META_REFRESH_URL_RE = re.compile(
+    r"(?:^|[;\s])url\s*=\s*(?P<q>['\"]?)(?P<url>[^;\"']+)(?P=q)",
+    re.IGNORECASE,
+)
+_JS_HEX_ESCAPE_RE = re.compile(r"\\x([0-9a-fA-F]{2})")
+_JS_UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+_JS_REDIRECT_PATTERNS = [
+    re.compile(
+        r"(?:window\.)?location(?:\.href)?\s*=\s*['\"](?P<url>[^'\"]+)['\"]",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:document\.)?location(?:\.href)?\s*=\s*['\"](?P<url>[^'\"]+)['\"]",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"location\.(?:assign|replace)\(\s*['\"](?P<url>[^'\"]+)['\"]\s*\)",
+        re.IGNORECASE,
+    ),
+]
+_OFFSCREEN_STYLE_RE = re.compile(
+    r"(?:left|right|top|bottom|text-indent)\s*:\s*-\d{2,}",
+    re.IGNORECASE,
+)
+_ZERO_SIZE_STYLE_RE = re.compile(
+    r"(?:width|height|font-size)\s*:\s*0(?:px|rem|em|%)?",
+    re.IGNORECASE,
+)
+_NUMERIC_ATTR_RE = re.compile(r"-?\d+(?:\.\d+)?")
+
+HTML_SOURCE_EMBEDDED = {
+    "iframe_src",
+    "script_src",
+    "image_src",
+    "object_data",
+    "embed_src",
+    "css_url",
+    "meta_refresh",
+    "svg_link",
+}
+
+HTML_REQUIRED_SOURCE_TYPES = {
+    "href",
+    "form_action",
+    "iframe_src",
+    "script_src",
+    "image_src",
+    "meta_refresh",
+    "css_url",
+    "js_redirect",
+    "object_data",
+    "embed_src",
+    "svg_link",
+    "base_resolved",
+}
 
 _BARE_DOMAINISH_RE = re.compile(
     r"^(?:www\.)?(?:[a-z0-9-]+\.)+[a-z]{2,}(?:[/:?#].*)?$",
@@ -309,6 +371,13 @@ def _safe_lower(value: Any) -> str:
 
 def _safe_str(value: Any) -> str:
     return str(value or "").strip()
+
+
+def _truncate_text(value: Any, limit: int = 120) -> str:
+    text = _safe_str(value)
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 3)].rstrip() + "..."
 
 
 def _coerce_int(value: Any, default: int = 0) -> int:
@@ -377,64 +446,120 @@ def _normalize_email_date(date_value: Any) -> Optional[str]:
         return raw
 
 
+def _decode_js_escapes(value: str) -> str:
+    text = _safe_str(value)
+    if not text:
+        return ""
+    text = text.replace("\\/", "/")
+    text = _JS_HEX_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
+    text = _JS_UNICODE_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
+    return text
+
+
+def _decode_url_variants(raw_value: str, max_rounds: int = 2) -> List[str]:
+    raw = _safe_str(raw_value)
+    if not raw:
+        return []
+
+    variants: List[str] = []
+
+    def add(candidate: str) -> None:
+        text = _safe_str(candidate)
+        if text and text not in variants:
+            variants.append(text)
+
+    add(raw)
+    decoded_html = unescape(raw)
+    add(decoded_html)
+    decoded_js = _decode_js_escapes(decoded_html)
+    add(decoded_js)
+
+    current = decoded_js
+    for _ in range(max_rounds):
+        next_value = unquote(current)
+        if not next_value or next_value == current:
+            break
+        add(next_value)
+        current = _decode_js_escapes(next_value)
+        add(current)
+
+    return variants
+
+
+def _extract_js_redirect_candidates(script_text: str) -> List[str]:
+    text = _decode_js_escapes(unescape(script_text or ""))
+    if not text:
+        return []
+
+    candidates: List[str] = []
+    for pattern in _JS_REDIRECT_PATTERNS:
+        for match in pattern.finditer(text):
+            candidate = _safe_str(match.group("url"))
+            if candidate:
+                candidates.append(candidate)
+
+    # Keep broad URL pickup as a fallback for obfuscated script snippets.
+    candidates.extend(_extract_urls_from_text(text))
+    return _unique_str_list(candidates)
+
+
 def _normalize_candidate_url(candidate: str) -> Optional[str]:
-    raw = _safe_str(candidate)
-    if not raw:
-        return None
+    for variant in _decode_url_variants(candidate, max_rounds=2):
+        raw = _safe_str(variant)
+        if not raw:
+            continue
 
-    raw = unescape(raw)
-    raw = raw.strip().strip("\"'<>[](){}")
-    raw = raw.replace("\u200b", "").replace("\u200c", "").replace("\u200d", "")
-    raw = re.sub(r"[\s\u00a0]+", "", raw)
-    if not raw:
-        return None
+        raw = raw.strip().strip("\"'<>[](){}")
+        raw = raw.replace("\u200b", "").replace("\u200c", "").replace("\u200d", "")
+        raw = re.sub(r"[\s\u00a0]+", "", raw)
+        if not raw:
+            continue
 
-    raw = re.sub(
-        r"^hxxps?://", lambda m: m.group(0).replace("hxx", "htt"), raw, flags=re.I
-    )
-    raw = re.sub(r"^www\.", "https://www.", raw, flags=re.I)
+        raw = re.sub(
+            r"^hxxps?://",
+            lambda m: m.group(0).replace("hxx", "htt"),
+            raw,
+            flags=re.I,
+        )
+        raw = re.sub(r"^www\.", "https://www.", raw, flags=re.I)
 
-    split = urlsplit(raw)
-    scheme = split.scheme.lower()
-    netloc = split.netloc.strip()
-    path = split.path or ""
-
-    if not scheme and netloc:
-        scheme = "https"
-    elif not scheme and raw.startswith("//"):
-        split = urlsplit("https:" + raw)
+        split = urlsplit(raw)
         scheme = split.scheme.lower()
         netloc = split.netloc.strip()
         path = split.path or ""
 
-    if scheme not in {"http", "https"}:
-        return None
-    if not netloc:
-        return None
+        if not scheme and netloc:
+            scheme = "https"
+        elif not scheme and raw.startswith("//"):
+            split = urlsplit("https:" + raw)
+            scheme = split.scheme.lower()
+            netloc = split.netloc.strip()
+            path = split.path or ""
 
-    host = split.hostname
-    if not host or any(part == "" for part in host.split(".")):
-        return None
+        if scheme not in {"http", "https"}:
+            continue
+        if not netloc:
+            continue
 
-    try:
-        ipaddress.ip_address(host)
-    except Exception:
-        pass
+        host = split.hostname
+        if not host or any(part == "" for part in host.split(".")):
+            continue
 
-    normalized = urlunsplit(
-        (
-            scheme,
-            split.netloc,
+        normalized = urlunsplit(
             (
-                path or "/"
-                if not path and not split.query and not split.fragment
-                else path
-            ),
-            split.query,
-            split.fragment,
+                scheme,
+                split.netloc,
+                (
+                    path or "/"
+                    if not path and not split.query and not split.fragment
+                    else path
+                ),
+                split.query,
+                split.fragment,
+            )
         )
-    )
-    return normalized
+        return normalized
+    return None
 
 
 def _normalize_qr_payload(candidate: str) -> Optional[str]:
@@ -517,7 +642,10 @@ def _extract_pdf_text_preview(payload: bytes) -> Optional[str]:
         extracted = _WS_RE.sub(" ", extracted).strip()
         if extracted:
             text_chunks.append(extracted)
-        if sum(len(chunk) for chunk in text_chunks) >= MAX_ATTACHMENT_TEXT_PREVIEW_CHARS * 2:
+        if (
+            sum(len(chunk) for chunk in text_chunks)
+            >= MAX_ATTACHMENT_TEXT_PREVIEW_CHARS * 2
+        ):
             break
 
     if not text_chunks:
@@ -775,47 +903,873 @@ class _VisibleTextExtractor(HTMLParser):
         self.hidden_chunks: List[str] = []
         self._hidden_stack: List[bool] = []
         self._current_hidden = False
+        self._skip_tag_depth = 0
+        self._style_tag_depth = 0
+        self.base_url: Optional[str] = None
         self.hrefs: List[str] = []
         self.srcs: List[str] = []
+        self.url_entries: List[Dict[str, Any]] = []
+
+    def _decode_escaped(self, value: str) -> str:
+        text = unescape(_safe_str(value))
+        if not text:
+            return ""
+        text = text.replace("\\/", "/")
+        text = _JS_HEX_ESCAPE_RE.sub(
+            lambda m: chr(int(m.group(1), 16)),
+            text,
+        )
+        text = _JS_UNICODE_ESCAPE_RE.sub(
+            lambda m: chr(int(m.group(1), 16)),
+            text,
+        )
+        return text.strip()
+
+    def _resolve_candidate(self, value: str) -> Optional[str]:
+        candidate = self._decode_escaped(value)
+        if not candidate:
+            return None
+
+        if candidate.startswith(("javascript:", "mailto:", "tel:", "cid:", "data:")):
+            return None
+        if candidate.startswith("//"):
+            candidate = "https:" + candidate
+        elif candidate.startswith(("/", "./", "../")) and self.base_url:
+            candidate = urljoin(self.base_url, candidate)
+
+        return _normalize_candidate_url(candidate)
+
+    def _visibility_for_source(self, source: str) -> str:
+        if self._current_hidden:
+            return "hidden"
+        if source in {
+            "iframe_src",
+            "script_src",
+            "img_src",
+            "link_href",
+            "meta_refresh",
+            "css_url",
+            "object_data",
+        }:
+            return "embedded"
+        return "visible"
+
+    def _kind_for_source(self, source: str) -> str:
+        if source == "form_action":
+            return "form_submission"
+        if source == "meta_refresh":
+            return "redirect_target"
+        if source in {
+            "iframe_src",
+            "script_src",
+            "img_src",
+            "link_href",
+            "css_url",
+            "object_data",
+        }:
+            return "embedded_resource"
+        if source == "event_handler":
+            return "embedded_script_link"
+        return "visible_link"
+
+    def _record_url(
+        self,
+        *,
+        source: str,
+        raw_value: str,
+        tag: str,
+        attribute: str,
+    ) -> None:
+        normalized = self._resolve_candidate(raw_value)
+        if not normalized:
+            return
+
+        if source == "href":
+            self.hrefs.append(normalized)
+        if source in {"img_src", "iframe_src", "script_src", "src"}:
+            self.srcs.append(normalized)
+
+        self.url_entries.append(
+            {
+                "url": normalized,
+                "normalized_url": normalized,
+                "source": source,
+                "tag": _safe_lower(tag),
+                "attribute": _safe_lower(attribute),
+                "visibility": self._visibility_for_source(source),
+                "kind": self._kind_for_source(source),
+                "raw_value": _truncate_text(raw_value, 220),
+            }
+        )
+
+    def _record_css_urls(self, css_text: str, *, tag: str, attribute: str) -> None:
+        decoded = self._decode_escaped(css_text)
+        if not decoded:
+            return
+        for match in _CSS_URL_RE.finditer(decoded):
+            self._record_url(
+                source="css_url",
+                raw_value=_safe_str(match.group("url")),
+                tag=tag,
+                attribute=attribute,
+            )
+
+    def _record_meta_refresh(
+        self, content_value: str, *, tag: str, attribute: str
+    ) -> None:
+        decoded = self._decode_escaped(content_value)
+        if not decoded:
+            return
+        for match in _META_REFRESH_URL_RE.finditer(decoded):
+            self._record_url(
+                source="meta_refresh",
+                raw_value=_safe_str(match.group("url")),
+                tag=tag,
+                attribute=attribute,
+            )
+
+    def _record_event_handler(
+        self, handler_value: str, *, tag: str, attribute: str
+    ) -> None:
+        decoded = self._decode_escaped(handler_value)
+        if not decoded:
+            return
+        for url in _extract_urls_from_text(decoded):
+            self._record_url(
+                source="event_handler",
+                raw_value=url,
+                tag=tag,
+                attribute=attribute,
+            )
 
     def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        tag_norm = _safe_lower(tag)
         attrs_dict = {k.lower(): (v or "") for k, v in attrs}
         style = attrs_dict.get("style", "")
         hidden = (
             "hidden" in attrs_dict
-            or tag.lower() in {"script", "style", "noscript"}
+            or attrs_dict.get("aria-hidden", "").lower() == "true"
+            or attrs_dict.get("type", "").lower() == "hidden"
+            or tag_norm in {"script", "style", "noscript", "template"}
             or bool(style and _STYLE_HIDDEN_RE.search(style))
         )
-        href = attrs_dict.get("href")
-        src = attrs_dict.get("src")
+
+        if tag_norm in {"script", "style", "noscript", "template"}:
+            self._skip_tag_depth += 1
+        if tag_norm == "style":
+            self._style_tag_depth += 1
+
+        if tag_norm == "base":
+            base_href = attrs_dict.get("href", "")
+            normalized_base = self._resolve_candidate(base_href)
+            if normalized_base:
+                self.base_url = normalized_base
+
+        href = attrs_dict.get("href", "")
+        src = attrs_dict.get("src", "")
+        action = attrs_dict.get("action", "")
+        data_attr = attrs_dict.get("data", "")
+        poster = attrs_dict.get("poster", "")
+
         if href:
-            self.hrefs.append(href)
+            source = "link_href" if tag_norm == "link" else "href"
+            self._record_url(
+                source=source, raw_value=href, tag=tag_norm, attribute="href"
+            )
+
         if src:
-            self.srcs.append(src)
+            source = {
+                "iframe": "iframe_src",
+                "script": "script_src",
+                "img": "img_src",
+            }.get(tag_norm, "src")
+            self._record_url(
+                source=source, raw_value=src, tag=tag_norm, attribute="src"
+            )
+
+        if action:
+            self._record_url(
+                source="form_action",
+                raw_value=action,
+                tag=tag_norm,
+                attribute="action",
+            )
+
+        if data_attr and tag_norm == "object":
+            self._record_url(
+                source="object_data",
+                raw_value=data_attr,
+                tag=tag_norm,
+                attribute="data",
+            )
+
+        if poster:
+            self._record_url(
+                source="src",
+                raw_value=poster,
+                tag=tag_norm,
+                attribute="poster",
+            )
+
+        srcset = attrs_dict.get("srcset", "")
+        if srcset:
+            for candidate in srcset.split(","):
+                value = _safe_str(candidate).split(" ", 1)[0]
+                if value:
+                    self._record_url(
+                        source="src",
+                        raw_value=value,
+                        tag=tag_norm,
+                        attribute="srcset",
+                    )
+
+        if style:
+            self._record_css_urls(style, tag=tag_norm, attribute="style")
+
+        if (
+            tag_norm == "meta"
+            and _safe_lower(attrs_dict.get("http-equiv")) == "refresh"
+        ):
+            self._record_meta_refresh(
+                attrs_dict.get("content", ""),
+                tag=tag_norm,
+                attribute="content",
+            )
+
+        for attr_name, attr_value in attrs_dict.items():
+            if attr_name.startswith("on") and attr_value:
+                self._record_event_handler(
+                    attr_value,
+                    tag=tag_norm,
+                    attribute=attr_name,
+                )
+
         self._hidden_stack.append(self._current_hidden)
         self._current_hidden = self._current_hidden or hidden
 
     def handle_endtag(self, tag: str) -> None:
+        tag_norm = _safe_lower(tag)
+        if tag_norm in {"script", "style", "noscript", "template"}:
+            self._skip_tag_depth = max(0, self._skip_tag_depth - 1)
+        if tag_norm == "style":
+            self._style_tag_depth = max(0, self._style_tag_depth - 1)
         if self._hidden_stack:
             self._current_hidden = self._hidden_stack.pop()
 
     def handle_data(self, data: str) -> None:
-        text = (data or "").strip()
+        text = unescape((data or "")).strip()
         if not text:
+            return
+        if self._style_tag_depth > 0:
+            self._record_css_urls(text, tag="style", attribute="text")
+            return
+        if self._skip_tag_depth > 0:
+            self._record_event_handler(
+                text,
+                tag="script",
+                attribute="text",
+            )
             return
         if self._current_hidden:
             self.hidden_chunks.append(text)
         else:
             self.visible_chunks.append(text)
 
-    def extract(self, html: str) -> Tuple[str, List[str], List[str], List[str]]:
+    def extract(
+        self,
+        html: str,
+    ) -> Tuple[str, List[str], List[str], List[str], List[Dict[str, Any]]]:
         self.feed(html or "")
         return (
             _WS_RE.sub(" ", " ".join(self.visible_chunks)).strip(),
             [h for h in self.hidden_chunks if h],
             _normalize_url_list(self.hrefs),
             _normalize_url_list(self.srcs),
+            self.url_entries,
         )
+
+
+def _merge_html_url_details(rows: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return _merge_html_url_occurrences(rows)
+
+
+def _numeric_attr_value(value: Any) -> Optional[float]:
+    text = _safe_str(value)
+    if not text:
+        return None
+    match = _NUMERIC_ATTR_RE.search(text)
+    if not match:
+        return None
+    try:
+        return float(match.group(0))
+    except Exception:
+        return None
+
+
+def _tag_style_text(tag: Any) -> str:
+    if not getattr(tag, "attrs", None):
+        return ""
+    return _safe_lower(tag.attrs.get("style") or "")
+
+
+def _tag_is_hidden(tag: Any) -> bool:
+    if tag is None or not getattr(tag, "attrs", None):
+        return False
+
+    attrs = {str(k).lower(): v for k, v in (tag.attrs or {}).items()}
+    if "hidden" in attrs:
+        return True
+    if _safe_lower(attrs.get("aria-hidden")) == "true":
+        return True
+    if _safe_lower(attrs.get("type")) == "hidden":
+        return True
+
+    style = _tag_style_text(tag)
+    if style and (
+        _STYLE_HIDDEN_RE.search(style)
+        or _OFFSCREEN_STYLE_RE.search(style)
+        or _ZERO_SIZE_STYLE_RE.search(style)
+    ):
+        return True
+
+    width = _numeric_attr_value(attrs.get("width"))
+    height = _numeric_attr_value(attrs.get("height"))
+    if width is not None and width <= 1:
+        return True
+    if height is not None and height <= 1:
+        return True
+
+    return False
+
+
+def _has_hidden_ancestor(tag: Any) -> bool:
+    node = tag
+    while node is not None:
+        if _tag_is_hidden(node):
+            return True
+        node = getattr(node, "parent", None)
+    return False
+
+
+def _is_tracking_pixel(tag: Any) -> bool:
+    if _safe_lower(getattr(tag, "name", "")) != "img":
+        return False
+    attrs = getattr(tag, "attrs", {}) or {}
+    width = _numeric_attr_value(attrs.get("width"))
+    height = _numeric_attr_value(attrs.get("height"))
+    style = _tag_style_text(tag)
+    if width is not None and width <= 1 and height is not None and height <= 1:
+        return True
+    if "width:1" in style and "height:1" in style:
+        return True
+    return False
+
+
+def _resolve_html_candidate_url(
+    raw_value: str, base_url: Optional[str]
+) -> Tuple[Optional[str], bool]:
+    prepared_variants: List[str] = []
+    for variant in _decode_url_variants(raw_value, max_rounds=2):
+        candidate = _safe_str(variant).strip().strip("\"'<>[](){}")
+        if not candidate:
+            continue
+        if candidate.startswith(("mailto:", "tel:", "cid:", "data:")):
+            continue
+        prepared_variants.append(candidate)
+
+    if not prepared_variants:
+        return None, False
+
+    # Pass 1: preserve absolute/decoded destinations before applying <base> joins.
+    for candidate in prepared_variants:
+        direct_candidate = (
+            "https:" + candidate if candidate.startswith("//") else candidate
+        )
+        normalized = _normalize_candidate_url(direct_candidate)
+        if normalized:
+            return normalized, False
+
+    # Pass 2: resolve only truly relative candidates with the discovered base URL.
+    if base_url:
+        for candidate in prepared_variants:
+            if candidate.startswith("#"):
+                continue
+            split = urlsplit(candidate)
+            if split.scheme or split.netloc or candidate.startswith("//"):
+                continue
+            normalized = _normalize_candidate_url(urljoin(base_url, candidate))
+            if normalized:
+                return normalized, True
+    return None, False
+
+
+def _kind_for_source_type(source_type: str) -> str:
+    source = _safe_lower(source_type)
+    if source == "form_action":
+        return "form_submission"
+    if source in {"meta_refresh", "js_redirect"}:
+        return "redirect_target"
+    if source in HTML_SOURCE_EMBEDDED:
+        return "embedded_resource"
+    return "visible_link"
+
+
+def _record_occurrence(
+    *,
+    occurrences: List[Dict[str, Any]],
+    source_type: str,
+    raw_value: str,
+    base_url: Optional[str],
+    tag: Any,
+    attribute: str,
+    extra_flags: Optional[Sequence[str]] = None,
+) -> None:
+    normalized_url, base_used = _resolve_html_candidate_url(raw_value, base_url)
+    if not normalized_url:
+        return
+
+    source_type = _safe_lower(source_type)
+    if source_type not in HTML_REQUIRED_SOURCE_TYPES:
+        source_type = "href"
+
+    visibility = "hidden" if _has_hidden_ancestor(tag) else "visible"
+    if source_type in HTML_SOURCE_EMBEDDED:
+        visibility = "embedded" if visibility != "hidden" else "hidden"
+
+    context_flags: List[str] = []
+    if visibility == "hidden":
+        context_flags.append("hidden_element")
+    if source_type in {"meta_refresh", "js_redirect"}:
+        context_flags.append("redirect_mechanism")
+    if source_type == "js_redirect":
+        context_flags.append("script_initiated")
+    if source_type == "form_action":
+        has_credential_fields = bool(
+            getattr(tag, "select", lambda *_: [])(
+                "input[type='password'], input[type='email'], input[name*='pass' i], input[name*='user' i], input[name*='login' i]"
+            )
+        )
+        if has_credential_fields:
+            context_flags.append("credential_form")
+        if urlsplit(normalized_url).scheme in {"http", "https"}:
+            context_flags.append("external_form_action")
+    if source_type == "image_src" and _is_tracking_pixel(tag):
+        context_flags.append("tracking_pixel")
+    if base_used:
+        context_flags.append("base_resolved")
+
+    for flag in extra_flags or []:
+        normalized_flag = _safe_lower(flag)
+        if normalized_flag:
+            context_flags.append(normalized_flag)
+
+    context_flags = _unique_str_list(context_flags)
+    effective_source = "base_resolved" if base_used else source_type
+    occurrence = {
+        "original_url": _safe_str(raw_value),
+        "normalized_url": normalized_url,
+        "url": normalized_url,
+        "source_type": effective_source,
+        "origin_source_type": source_type,
+        "visibility": visibility,
+        "context_flags": context_flags,
+        "tag": _safe_lower(getattr(tag, "name", "") or ""),
+        "attribute": _safe_lower(attribute),
+        "kind": _kind_for_source_type(source_type),
+    }
+    occurrences.append(occurrence)
+
+
+def _merge_html_url_occurrences(
+    occurrences: Iterable[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    grouped: Dict[str, Dict[str, Any]] = {}
+    order: List[str] = []
+
+    for occ in occurrences or []:
+        if not isinstance(occ, dict):
+            continue
+        normalized = _normalize_candidate_url(
+            _safe_str(occ.get("normalized_url") or occ.get("url") or "")
+        )
+        if not normalized:
+            continue
+
+        row = grouped.get(normalized)
+        if row is None:
+            row = {
+                "url": normalized,
+                "normalized_url": normalized,
+                "original_urls": [],
+                "source_types": [],
+                "visibilities": [],
+                "context_flags": [],
+                "kinds": [],
+                "source_details": [],
+                "source_count": 0,
+            }
+            grouped[normalized] = row
+            order.append(normalized)
+
+        original_url = _safe_str(occ.get("original_url"))
+        if original_url and original_url not in row["original_urls"]:
+            row["original_urls"].append(original_url)
+
+        source_type = _safe_lower(occ.get("source_type"))
+        origin_source = _safe_lower(occ.get("origin_source_type"))
+        visibility = _safe_lower(occ.get("visibility"))
+        kind = _safe_lower(occ.get("kind"))
+        flags = _unique_str_list(occ.get("context_flags") or [])
+
+        for value, key in (
+            (source_type, "source_types"),
+            (origin_source, "source_types"),
+            (visibility, "visibilities"),
+            (kind, "kinds"),
+        ):
+            if value and value not in row[key]:
+                row[key].append(value)
+        for flag in flags:
+            if flag not in row["context_flags"]:
+                row["context_flags"].append(flag)
+
+        detail = {
+            "source_type": source_type,
+            "origin_source_type": origin_source,
+            "visibility": visibility,
+            "context_flags": flags,
+            "tag": _safe_lower(occ.get("tag")),
+            "attribute": _safe_lower(occ.get("attribute")),
+            "original_url": original_url,
+        }
+        if detail not in row["source_details"]:
+            row["source_details"].append(detail)
+
+    merged: List[Dict[str, Any]] = []
+    for normalized in order:
+        row = grouped[normalized]
+        row["source_count"] = len(row["source_details"])
+        merged.append(row)
+    return merged
+
+
+def _extract_visible_and_hidden_html_dom(
+    html: str,
+) -> Tuple[
+    str, List[str], List[str], List[str], List[Dict[str, Any]], List[Dict[str, Any]]
+]:
+    if not html:
+        return "", [], [], [], [], []
+
+    if BeautifulSoup is None:
+        # Fallback path (should be rare); keep analyzer functional.
+        fallback_urls = _extract_urls_from_text(html)
+        fallback_occurrences = [
+            {
+                "original_url": url,
+                "normalized_url": url,
+                "url": url,
+                "source_type": "href",
+                "origin_source_type": "href",
+                "visibility": "visible",
+                "context_flags": [],
+                "tag": "",
+                "attribute": "",
+                "kind": "visible_link",
+            }
+            for url in fallback_urls
+        ]
+        text = _strip_html_tags(html)
+        return (
+            text,
+            [],
+            fallback_urls,
+            [],
+            fallback_occurrences,
+            _merge_html_url_occurrences(fallback_occurrences),
+        )
+
+    parser = "lxml"
+    try:
+        soup = BeautifulSoup(html, parser)
+    except Exception:
+        soup = BeautifulSoup(html, "html.parser")
+
+    visible_chunks: List[str] = []
+    hidden_chunks: List[str] = []
+    hrefs: List[str] = []
+    srcs: List[str] = []
+    occurrences: List[Dict[str, Any]] = []
+
+    base_url: Optional[str] = None
+    base_tag = soup.find("base", href=True)
+    if base_tag is not None:
+        base_url, _ = _resolve_html_candidate_url(_safe_str(base_tag.get("href")), None)
+
+    # Text extraction with hidden/visible split.
+    for node in soup.find_all(string=True):
+        if Comment is not None and isinstance(node, Comment):
+            continue
+        parent = getattr(node, "parent", None)
+        if parent is None:
+            continue
+        parent_name = _safe_lower(getattr(parent, "name", ""))
+        if parent_name in {"script", "style", "noscript", "template"}:
+            continue
+
+        text = _WS_RE.sub(" ", unescape(_safe_str(node))).strip()
+        if not text:
+            continue
+        if _has_hidden_ancestor(parent):
+            hidden_chunks.append(text)
+        else:
+            visible_chunks.append(text)
+
+    # Primary attribute extraction by tag type.
+    for tag in soup.find_all(True):
+        tag_name = _safe_lower(getattr(tag, "name", ""))
+
+        if tag_name == "a" and tag.get("href"):
+            _record_occurrence(
+                occurrences=occurrences,
+                source_type="href",
+                raw_value=_safe_str(tag.get("href")),
+                base_url=base_url,
+                tag=tag,
+                attribute="href",
+            )
+        if tag_name == "form" and tag.get("action"):
+            _record_occurrence(
+                occurrences=occurrences,
+                source_type="form_action",
+                raw_value=_safe_str(tag.get("action")),
+                base_url=base_url,
+                tag=tag,
+                attribute="action",
+            )
+        if tag_name == "iframe" and tag.get("src"):
+            _record_occurrence(
+                occurrences=occurrences,
+                source_type="iframe_src",
+                raw_value=_safe_str(tag.get("src")),
+                base_url=base_url,
+                tag=tag,
+                attribute="src",
+            )
+        if tag_name == "script" and tag.get("src"):
+            _record_occurrence(
+                occurrences=occurrences,
+                source_type="script_src",
+                raw_value=_safe_str(tag.get("src")),
+                base_url=base_url,
+                tag=tag,
+                attribute="src",
+            )
+        if tag_name == "img" and tag.get("src"):
+            _record_occurrence(
+                occurrences=occurrences,
+                source_type="image_src",
+                raw_value=_safe_str(tag.get("src")),
+                base_url=base_url,
+                tag=tag,
+                attribute="src",
+            )
+        if tag_name == "link" and tag.get("href"):
+            _record_occurrence(
+                occurrences=occurrences,
+                source_type="href",
+                raw_value=_safe_str(tag.get("href")),
+                base_url=base_url,
+                tag=tag,
+                attribute="href",
+            )
+        if tag_name == "object" and tag.get("data"):
+            _record_occurrence(
+                occurrences=occurrences,
+                source_type="object_data",
+                raw_value=_safe_str(tag.get("data")),
+                base_url=base_url,
+                tag=tag,
+                attribute="data",
+            )
+        if tag_name in {"embed", "audio", "video", "source"} and tag.get("src"):
+            _record_occurrence(
+                occurrences=occurrences,
+                source_type="embed_src",
+                raw_value=_safe_str(tag.get("src")),
+                base_url=base_url,
+                tag=tag,
+                attribute="src",
+            )
+
+        # SVG links.
+        inside_svg = bool(tag.find_parent("svg") or tag_name == "svg")
+        if inside_svg:
+            for svg_attr in ("xlink:href", "href"):
+                if tag.get(svg_attr):
+                    _record_occurrence(
+                        occurrences=occurrences,
+                        source_type="svg_link",
+                        raw_value=_safe_str(tag.get(svg_attr)),
+                        base_url=base_url,
+                        tag=tag,
+                        attribute=svg_attr,
+                    )
+
+        # Meta refresh redirects.
+        if tag_name == "meta" and _safe_lower(tag.get("http-equiv")) == "refresh":
+            content = _safe_str(tag.get("content"))
+            for match in _META_REFRESH_URL_RE.finditer(content):
+                _record_occurrence(
+                    occurrences=occurrences,
+                    source_type="meta_refresh",
+                    raw_value=_safe_str(match.group("url")),
+                    base_url=base_url,
+                    tag=tag,
+                    attribute="content",
+                    extra_flags=["redirect_mechanism"],
+                )
+
+        # CSS URL extraction from inline style attributes.
+        style_attr = _safe_str(tag.get("style"))
+        for match in _CSS_URL_RE.finditer(style_attr):
+            _record_occurrence(
+                occurrences=occurrences,
+                source_type="css_url",
+                raw_value=_safe_str(match.group("url")),
+                base_url=base_url,
+                tag=tag,
+                attribute="style",
+            )
+
+        # Script-based redirect extraction from inline handlers and javascript: URLs.
+        attrs = getattr(tag, "attrs", {}) or {}
+        for attr_name, raw_attr_value in attrs.items():
+            attr_name_norm = _safe_lower(attr_name)
+            values = (
+                raw_attr_value if isinstance(raw_attr_value, list) else [raw_attr_value]
+            )
+            for value in values:
+                value_text = _safe_str(value)
+                if not value_text:
+                    continue
+
+                if attr_name_norm.startswith("on"):
+                    for candidate in _extract_js_redirect_candidates(value_text):
+                        _record_occurrence(
+                            occurrences=occurrences,
+                            source_type="js_redirect",
+                            raw_value=candidate,
+                            base_url=base_url,
+                            tag=tag,
+                            attribute=attr_name_norm,
+                            extra_flags=["script_initiated", "redirect_mechanism"],
+                        )
+
+                if value_text.lower().startswith("javascript:"):
+                    script_payload = value_text.split(":", 1)[1]
+                    for candidate in _extract_js_redirect_candidates(script_payload):
+                        _record_occurrence(
+                            occurrences=occurrences,
+                            source_type="js_redirect",
+                            raw_value=candidate,
+                            base_url=base_url,
+                            tag=tag,
+                            attribute=attr_name_norm,
+                            extra_flags=["script_initiated", "redirect_mechanism"],
+                        )
+
+                # Uncommon URL-bearing attributes, including data-*.
+                if attr_name_norm.startswith("data-") or attr_name_norm in {
+                    "data",
+                    "data-url",
+                    "data-href",
+                    "content",
+                }:
+                    for candidate in _extract_urls_from_text(value_text):
+                        _record_occurrence(
+                            occurrences=occurrences,
+                            source_type="href",
+                            raw_value=candidate,
+                            base_url=base_url,
+                            tag=tag,
+                            attribute=attr_name_norm,
+                        )
+
+        # Script body extraction.
+        if tag_name == "script":
+            script_body = _safe_str(tag.string or tag.get_text(" "))
+            for candidate in _extract_js_redirect_candidates(script_body):
+                _record_occurrence(
+                    occurrences=occurrences,
+                    source_type="js_redirect",
+                    raw_value=candidate,
+                    base_url=base_url,
+                    tag=tag,
+                    attribute="text",
+                    extra_flags=["script_initiated", "redirect_mechanism"],
+                )
+
+        # <style> body CSS URLs.
+        if tag_name == "style":
+            style_body = _safe_str(tag.string or tag.get_text(" "))
+            for match in _CSS_URL_RE.finditer(style_body):
+                _record_occurrence(
+                    occurrences=occurrences,
+                    source_type="css_url",
+                    raw_value=_safe_str(match.group("url")),
+                    base_url=base_url,
+                    tag=tag,
+                    attribute="text",
+                )
+
+    # URL awareness inside HTML comments.
+    if Comment is not None:
+        for comment in soup.find_all(
+            string=lambda text: Comment is not None and isinstance(text, Comment)
+        ):
+            for candidate in _extract_urls_from_text(_safe_str(comment)):
+                _record_occurrence(
+                    occurrences=occurrences,
+                    source_type="href",
+                    raw_value=candidate,
+                    base_url=base_url,
+                    tag=getattr(comment, "parent", None),
+                    attribute="comment",
+                    extra_flags=["hidden_element", "comment_only"],
+                )
+
+    merged = _merge_html_url_occurrences(occurrences)
+
+    for occ in occurrences:
+        source = _safe_lower(occ.get("origin_source_type") or occ.get("source_type"))
+        url = _safe_str(occ.get("normalized_url"))
+        if not url:
+            continue
+        if source == "href":
+            hrefs.append(url)
+        if source in {
+            "iframe_src",
+            "script_src",
+            "image_src",
+            "object_data",
+            "embed_src",
+            "svg_link",
+            "css_url",
+            "meta_refresh",
+            "js_redirect",
+        }:
+            srcs.append(url)
+
+    visible_text = _WS_RE.sub(" ", " ".join(visible_chunks)).strip()
+    return (
+        visible_text,
+        _unique_str_list(hidden_chunks),
+        _unique_str_list(hrefs),
+        _unique_str_list(srcs),
+        occurrences,
+        merged,
+    )
 
 
 def _parse_message(email_text: Any) -> Message:
@@ -866,29 +1820,24 @@ def _label_from_score(score: int) -> str:
 
 def _extract_visible_and_hidden_html(
     html: str,
-) -> Tuple[str, List[str], List[str], List[str]]:
-    extractor = _VisibleTextExtractor()
-    visible, hidden, hrefs, srcs = extractor.extract(html or "")
-
-    regex_hidden: List[str] = []
-    for m in re.finditer(
-        r"<(?P<tag>[a-z0-9]+)(?P<attrs>[^>]*)>(?P<body>.*?)</(?P=tag)>",
-        html or "",
-        re.I | re.S,
-    ):
-        attrs = m.group("attrs") or ""
-        body = m.group("body") or ""
-        if _STYLE_HIDDEN_RE.search(attrs) or "hidden" in attrs.lower():
-            cleaned = _strip_html_tags(body)
-            if cleaned:
-                regex_hidden.append(cleaned)
-
-    return (
+) -> Tuple[
+    str,
+    List[str],
+    List[str],
+    List[str],
+    List[Dict[str, Any]],
+    List[Dict[str, Any]],
+]:
+    (
         visible,
-        _unique_preserve([x for x in hidden + regex_hidden if x]),
+        hidden,
         hrefs,
         srcs,
-    )
+        _occurrences,
+        merged_url_entries,
+    ) = _extract_visible_and_hidden_html_dom(html or "")
+
+    return (visible, hidden, hrefs, srcs, _occurrences, merged_url_entries)
 
 
 def _has_mostly_benign_hidden_html(html: str, hidden_texts: List[str]) -> bool:
@@ -1201,7 +2150,9 @@ def _normalize_attachment_record(att: Dict[str, Any]) -> Dict[str, Any]:
     )
 
     qr_payload_heuristic_hits = [
-        payload_text for payload_text in qr_payloads if qr_payload_seems_phishy(payload_text)
+        payload_text
+        for payload_text in qr_payloads
+        if qr_payload_seems_phishy(payload_text)
     ]
     qr_phishing_risk = bool(qr_payload_heuristic_hits)
 
@@ -1315,6 +2266,8 @@ def extract_body_content(msg: Message) -> Dict[str, Any]:
     hidden_html_texts: List[str] = []
     html_hrefs: List[str] = []
     html_srcs: List[str] = []
+    html_url_occurrences: List[Dict[str, Any]] = []
+    html_url_details: List[Dict[str, Any]] = []
 
     try:
         if msg.is_multipart():
@@ -1338,14 +2291,21 @@ def extract_body_content(msg: Message) -> Dict[str, Any]:
                     plain_parts.append(payload)
                 elif ctype == "text/html":
                     html_parts.append(payload)
-                    visible, hidden, hrefs, srcs = _extract_visible_and_hidden_html(
-                        payload
-                    )
+                    (
+                        visible,
+                        hidden,
+                        hrefs,
+                        srcs,
+                        occurrences,
+                        details,
+                    ) = _extract_visible_and_hidden_html(payload)
                     if visible:
                         plain_parts.append(visible)
                     hidden_html_texts.extend(hidden)
                     html_hrefs.extend(hrefs)
                     html_srcs.extend(srcs)
+                    html_url_occurrences.extend(occurrences)
+                    html_url_details.extend(details)
         else:
             ctype = _safe_lower(msg.get_content_type())
             payload = _safe_get_content(msg)
@@ -1354,14 +2314,21 @@ def extract_body_content(msg: Message) -> Dict[str, Any]:
                 if payload:
                     if ctype == "text/html":
                         html_parts.append(payload)
-                        visible, hidden, hrefs, srcs = _extract_visible_and_hidden_html(
-                            payload
-                        )
+                        (
+                            visible,
+                            hidden,
+                            hrefs,
+                            srcs,
+                            occurrences,
+                            details,
+                        ) = _extract_visible_and_hidden_html(payload)
                         if visible:
                             plain_parts.append(visible)
                         hidden_html_texts.extend(hidden)
                         html_hrefs.extend(hrefs)
                         html_srcs.extend(srcs)
+                        html_url_occurrences.extend(occurrences)
+                        html_url_details.extend(details)
                     else:
                         plain_parts.append(payload)
     except Exception:
@@ -1376,6 +2343,10 @@ def extract_body_content(msg: Message) -> Dict[str, Any]:
         "hidden_html_texts": _unique_preserve([x for x in hidden_html_texts if x]),
         "html_hrefs": _normalize_url_list(html_hrefs),
         "html_srcs": _normalize_url_list(html_srcs),
+        "html_url_occurrences": [
+            row for row in html_url_occurrences if isinstance(row, dict)
+        ],
+        "html_url_details": _merge_html_url_details(html_url_details),
     }
 
 
@@ -1511,6 +2482,19 @@ def analyze_email_content(
     html_parts = body.get("html_parts") or []
     html_hrefs = body.get("html_hrefs") or []
     html_srcs = body.get("html_srcs") or []
+    html_url_occurrences = body.get("html_url_occurrences") or []
+    html_url_details = body.get("html_url_details") or []
+
+    html_source_counts: Dict[str, int] = {}
+    hidden_embedded_url_count = 0
+    for row in html_url_occurrences:
+        if not isinstance(row, dict):
+            continue
+        source = _safe_lower(row.get("source_type") or row.get("origin_source_type"))
+        if source:
+            html_source_counts[source] = html_source_counts.get(source, 0) + 1
+        if _safe_lower(row.get("visibility")) == "hidden":
+            hidden_embedded_url_count += 1
 
     body_joined = "\n".join(
         [plain_text, html_visible_text, "\n".join(hidden_html_texts)]
@@ -1599,6 +2583,18 @@ def analyze_email_content(
         "decoded_qr_payloads": decoded_payloads,
         "html_hrefs": _normalize_url_list(html_hrefs),
         "html_srcs": _normalize_url_list(html_srcs),
+        "html_url_count": len([r for r in html_url_details if isinstance(r, dict)]),
+        "html_url_occurrence_count": len(
+            [r for r in html_url_occurrences if isinstance(r, dict)]
+        ),
+        "hidden_embedded_url_count": hidden_embedded_url_count,
+        "html_url_source_counts": {
+            key: html_source_counts[key] for key in sorted(html_source_counts.keys())
+        },
+        "html_url_occurrences": [
+            row for row in html_url_occurrences if isinstance(row, dict)
+        ],
+        "html_url_details": [row for row in html_url_details if isinstance(row, dict)],
     }
 
 
@@ -1612,6 +2608,21 @@ def _collect_candidate_links(
     candidates: List[str] = []
     attachment_urls: List[str] = []
     attachment_text_previews: List[str] = []
+    html_detail_urls: List[str] = []
+
+    for row in body.get("html_url_occurrences") or []:
+        if not isinstance(row, dict):
+            continue
+        url = _safe_str(row.get("normalized_url") or row.get("url") or "")
+        if url:
+            html_detail_urls.append(url)
+
+    for row in body.get("html_url_details") or []:
+        if not isinstance(row, dict):
+            continue
+        url = _safe_str(row.get("normalized_url") or row.get("url") or "")
+        if url:
+            html_detail_urls.append(url)
 
     for att in content_analysis.get("attachments") or []:
         if not isinstance(att, dict):
@@ -1628,6 +2639,7 @@ def _collect_candidate_links(
         "\n".join(body.get("hidden_html_texts") or []),
         "\n".join(body.get("html_hrefs") or []),
         "\n".join(body.get("html_srcs") or []),
+        "\n".join(html_detail_urls),
         "\n".join(content_analysis.get("decoded_qr_payloads") or []),
         "\n".join(attachment_text_previews),
         (
@@ -1642,8 +2654,118 @@ def _collect_candidate_links(
     candidates.extend(
         _normalize_url_list(content_analysis.get("decoded_qr_payloads") or [])
     )
+    candidates.extend(_normalize_url_list(html_detail_urls))
     candidates.extend(_normalize_url_list(attachment_urls))
     return _normalize_url_list(candidates)
+
+
+def _annotate_enriched_links_with_html_context(
+    enriched_links: Sequence[Dict[str, Any]],
+    html_url_occurrences: Sequence[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    context_lookup: Dict[str, Dict[str, Any]] = {}
+    for row in html_url_occurrences or []:
+        if not isinstance(row, dict):
+            continue
+        normalized = normalize_url(
+            _safe_str(row.get("normalized_url") or row.get("url") or "")
+        )
+        if not normalized:
+            continue
+
+        item = context_lookup.get(normalized)
+        if item is None:
+            item = {
+                "source_types": set(),
+                "visibilities": set(),
+                "context_flags": set(),
+                "occurrence_count": 0,
+            }
+            context_lookup[normalized] = item
+
+        source_type = _safe_lower(
+            row.get("source_type") or row.get("origin_source_type")
+        )
+        visibility = _safe_lower(row.get("visibility"))
+        flags = [
+            _safe_lower(x) for x in (row.get("context_flags") or []) if _safe_lower(x)
+        ]
+        if source_type:
+            item["source_types"].add(source_type)
+        if visibility:
+            item["visibilities"].add(visibility)
+        item["context_flags"].update(flags)
+        item["occurrence_count"] += 1
+
+    if not context_lookup:
+        return [dict(x) for x in enriched_links or []]
+
+    enriched_with_context: List[Dict[str, Any]] = []
+    for entry in enriched_links or []:
+        row = dict(entry or {})
+        normalized = normalize_url(_safe_str(row.get("url") or ""))
+        context = context_lookup.get(normalized)
+        if not context:
+            enriched_with_context.append(row)
+            continue
+
+        tags = _unique_str_list(row.get("tags") or [])
+        reasons = _unique_str_list(row.get("reasons") or [])
+
+        source_types = sorted(list(context.get("source_types", set())))
+        visibilities = sorted(list(context.get("visibilities", set())))
+        context_flags = sorted(list(context.get("context_flags", set())))
+        occurrence_count = _coerce_int(context.get("occurrence_count", 0), 0)
+
+        if "form_action" in source_types:
+            reasons.append("form_action")
+        if "js_redirect" in source_types:
+            reasons.append("js_redirect")
+        if "meta_refresh" in source_types:
+            reasons.append("redirect_mechanism")
+        if "base_resolved" in source_types:
+            reasons.append("base_resolved")
+        if set(source_types).intersection(
+            {
+                "iframe_src",
+                "script_src",
+                "object_data",
+                "embed_src",
+                "svg_link",
+                "css_url",
+            }
+        ):
+            reasons.append("embedded_delivery")
+
+        if "credential_form" in context_flags:
+            tags.append("credential_lure")
+            reasons.append("credential_form")
+        if "external_form_action" in context_flags:
+            tags.append("phishing_bait")
+            reasons.append("external_form_action")
+        if "redirect_mechanism" in context_flags:
+            reasons.append("redirect_mechanism")
+        if "script_initiated" in context_flags:
+            reasons.append("script_initiated")
+        if "hidden_element" in context_flags:
+            reasons.append("hidden_element")
+        if "tracking_pixel" in context_flags:
+            reasons.append("tracking_pixel")
+
+        if occurrence_count >= 2 and len(source_types) >= 2:
+            reasons.append("multi_vector_delivery")
+
+        row["tags"] = _unique_str_list(tags)
+        row["reasons"] = _unique_str_list(reasons)
+        row["html_context"] = {
+            "source_types": source_types,
+            "visibilities": visibilities,
+            "context_flags": context_flags,
+            "occurrence_count": occurrence_count,
+        }
+        enriched_with_context.append(row)
+
+    return enriched_with_context
 
 
 def _collect_static_link_signals(
@@ -1730,9 +2852,7 @@ def _looks_like_low_value_url(url: str) -> bool:
         return True
 
     if _looks_like_tracking_host(host) and (
-        path.startswith("/f/a/")
-        or path.startswith("/f/r/")
-        or len(path) > 48
+        path.startswith("/f/a/") or path.startswith("/f/r/") or len(path) > 48
     ):
         return True
 
@@ -1740,7 +2860,9 @@ def _looks_like_low_value_url(url: str) -> bool:
         return True
     if any(hint in path for hint in LOW_VALUE_PATH_HINTS):
         return True
-    if any(host.startswith(prefix) for prefix in {"img.", "cdn.", "static.", "assets."}):
+    if any(
+        host.startswith(prefix) for prefix in {"img.", "cdn.", "static.", "assets."}
+    ):
         return True
     if "utm_" in query and not any(
         keyword in joined
@@ -1781,7 +2903,9 @@ def _compute_live_priority_score(
         score += 12
     if tag_set.intersection(HIGH_VALUE_SIGNAL_TAGS):
         score += 20
-    if reason_set.intersection({"lookalike", "credential_path", "credential_lure_combo"}):
+    if reason_set.intersection(
+        {"lookalike", "credential_path", "credential_lure_combo"}
+    ):
         score += 18
     parsed = urlsplit(_safe_str(url))
     lure_text = _safe_lower(parsed.path)
@@ -1790,7 +2914,9 @@ def _compute_live_priority_score(
 
     if whitelisted:
         score -= 12
-    if _looks_like_low_value_url(url) and not tag_set.intersection(HIGH_VALUE_SIGNAL_TAGS):
+    if _looks_like_low_value_url(url) and not tag_set.intersection(
+        HIGH_VALUE_SIGNAL_TAGS
+    ):
         score -= 20
 
     return score
@@ -1997,15 +3123,16 @@ async def enrich_links_async(
             whitelisted=whitelisted,
         )
         high_value = (
-            bool({_safe_lower(tag) for tag in tags}.intersection(HIGH_VALUE_SIGNAL_TAGS))
+            bool(
+                {_safe_lower(tag) for tag in tags}.intersection(HIGH_VALUE_SIGNAL_TAGS)
+            )
             or priority_score >= 18
         )
         low_value = _looks_like_low_value_url(str(item.get("url") or ""))
         group_key = group_key_by_normalized.get(normalized_url, "")
         tracking_group_low_value = low_value and group_key.endswith("|tracking")
         repetitive_group_low_value = (
-            low_value
-            and group_frequency.get(group_key, 0) > URL_ANALYSIS_MAX_PER_GROUP
+            low_value and group_frequency.get(group_key, 0) > URL_ANALYSIS_MAX_PER_GROUP
         )
 
         if tracking_group_low_value and not high_value:
@@ -2219,6 +3346,17 @@ def compute_link_risks(
             "credential_lure": 12,
             "qr": 18,
             "decoded_qr": 20,
+            "form_action": 18,
+            "credential_form": 28,
+            "external_form_action": 30,
+            "js_redirect": 24,
+            "redirect_mechanism": 16,
+            "script_initiated": 16,
+            "hidden_element": 12,
+            "embedded_delivery": 10,
+            "multi_vector_delivery": 18,
+            "base_resolved": 4,
+            "tracking_pixel": 2,
         }
         for item in tags + reasons:
             if not item or item in seen:
@@ -2252,6 +3390,9 @@ def compute_link_risks(
                     "credential_lure",
                     "phishing_bait",
                     "live_analysis",
+                    "credential_form",
+                    "external_form_action",
+                    "js_redirect",
                 }
                 for item in tags + reasons
             )
@@ -2360,7 +3501,9 @@ def _verdict_rank(verdict: str) -> int:
     return 0
 
 
-def _build_link_risk_lookup(link_risks: Sequence[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+def _build_link_risk_lookup(
+    link_risks: Sequence[Dict[str, Any]],
+) -> Dict[str, Dict[str, Any]]:
     lookup: Dict[str, Dict[str, Any]] = {}
     for item in link_risks or []:
         if not isinstance(item, dict):
@@ -2401,11 +3544,23 @@ def _serialize_url_intelligence(
             "analysis_status": "not_observed",
             "risk_score": 0,
             "verdict": "unknown",
+            "reputation": "unknown",
             "summary": "URL was not observed by the live analysis pipeline.",
             "final_url": normalized or url,
             "redirect_count": 0,
             "status_code": None,
+            "destination_type": None,
+            "evidence_signals": [],
+            "blocked_evidence": False,
+            "credential_lure_indicators": False,
         }
+
+    evidence_rows = risk_entry.get("evidence") or []
+    evidence_signals = [
+        _safe_lower(row.get("signal"))
+        for row in evidence_rows
+        if isinstance(row, dict) and row.get("signal")
+    ]
 
     return {
         "url": url,
@@ -2414,11 +3569,120 @@ def _serialize_url_intelligence(
         "analysis_status": _safe_lower(risk_entry.get("analysis_status") or "unknown"),
         "risk_score": _coerce_int(risk_entry.get("risk_score", 0), 0),
         "verdict": _safe_lower(risk_entry.get("verdict") or "unknown"),
+        "reputation": _safe_lower(risk_entry.get("verdict") or "unknown"),
         "summary": _safe_str(risk_entry.get("summary") or ""),
         "final_url": _safe_str(risk_entry.get("final_url") or normalized or url),
         "redirect_count": _coerce_int(risk_entry.get("redirect_count", 0), 0),
         "status_code": risk_entry.get("status_code"),
+        "destination_type": risk_entry.get("content_type"),
+        "evidence_signals": _unique_str_list(evidence_signals),
+        "blocked_evidence": bool(
+            set(evidence_signals).intersection({"blacklisted_domain", "blocked"})
+        ),
+        "credential_lure_indicators": bool(
+            set(evidence_signals).intersection(
+                {
+                    "credential_capture_form",
+                    "page_lure_terms",
+                    "password_form",
+                    "external_form_action",
+                }
+            )
+        ),
     }
+
+
+def _enrich_html_urls_with_intelligence(
+    *,
+    html_url_occurrences: Sequence[Dict[str, Any]],
+    link_risks: Sequence[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, int]]:
+    lookup = _build_link_risk_lookup(link_risks)
+    enriched_occurrences: List[Dict[str, Any]] = []
+    source_counts: Dict[str, int] = {}
+
+    for occurrence in html_url_occurrences or []:
+        if not isinstance(occurrence, dict):
+            continue
+        url = _safe_str(
+            occurrence.get("normalized_url")
+            or occurrence.get("url")
+            or occurrence.get("original_url")
+            or ""
+        )
+        if not url:
+            continue
+
+        source_type = _safe_lower(occurrence.get("source_type") or "href")
+        origin_source = _safe_lower(
+            occurrence.get("origin_source_type") or source_type or "href"
+        )
+        visibility = _safe_lower(occurrence.get("visibility") or "visible")
+        context_flags = _unique_str_list(occurrence.get("context_flags") or [])
+        kind = _safe_lower(
+            occurrence.get("kind") or _kind_for_source_type(origin_source)
+        )
+        sources = _unique_str_list([source_type, origin_source])
+        original_url = _safe_str(occurrence.get("original_url") or url)
+
+        source_counts[source_type] = source_counts.get(source_type, 0) + 1
+
+        risk_entry = lookup.get(normalize_url(url))
+        url_intel = _serialize_url_intelligence(
+            url=url,
+            risk_entry=risk_entry,
+            sources=sources,
+        )
+
+        enriched_occurrences.append(
+            {
+                "original_url": original_url,
+                "normalized_url": normalize_url(url),
+                "url": normalize_url(url),
+                "source_type": source_type,
+                "origin_source_type": origin_source,
+                "visibility": visibility,
+                "context_flags": context_flags,
+                "tag": _safe_lower(occurrence.get("tag")),
+                "attribute": _safe_lower(occurrence.get("attribute")),
+                "kind": kind,
+                "url_analysis": url_intel,
+                "verdict": _safe_lower(url_intel.get("verdict") or "unknown"),
+                "analysis_status": _safe_lower(
+                    url_intel.get("analysis_status") or "unknown"
+                ),
+                "is_hidden": visibility == "hidden",
+                "is_embedded": visibility == "embedded",
+            }
+        )
+
+    enriched_details = _merge_html_url_occurrences(enriched_occurrences)
+    for row in enriched_details:
+        if not isinstance(row, dict):
+            continue
+        normalized = _safe_str(row.get("normalized_url") or row.get("url") or "")
+        risk_entry = lookup.get(normalize_url(normalized))
+        row["url_analysis"] = _serialize_url_intelligence(
+            url=normalized,
+            risk_entry=risk_entry,
+            sources=_unique_str_list(row.get("source_types") or []),
+        )
+        row["verdict"] = _safe_lower((row.get("url_analysis") or {}).get("verdict"))
+        row["analysis_status"] = _safe_lower(
+            (row.get("url_analysis") or {}).get("analysis_status")
+        )
+        row["is_hidden"] = "hidden" in {
+            _safe_lower(v) for v in (row.get("visibilities") or [])
+        }
+        row["is_embedded"] = "embedded" in {
+            _safe_lower(v) for v in (row.get("visibilities") or [])
+        }
+
+    return (
+        enriched_occurrences,
+        enriched_details,
+        {key: source_counts[key] for key in sorted(source_counts.keys())},
+    )
 
 
 def _attachment_metadata_risk(att: Dict[str, Any]) -> Tuple[int, List[str]]:
@@ -2568,10 +3832,14 @@ def _enrich_attachments_with_url_intelligence(
         ]
 
         malicious_urls = [
-            x for x in url_analysis_results if _safe_lower(x.get("verdict")) == "malicious"
+            x
+            for x in url_analysis_results
+            if _safe_lower(x.get("verdict")) == "malicious"
         ]
         suspicious_urls = [
-            x for x in url_analysis_results if _safe_lower(x.get("verdict")) == "suspicious"
+            x
+            for x in url_analysis_results
+            if _safe_lower(x.get("verdict")) == "suspicious"
         ]
         benign_urls = [
             x
@@ -2595,7 +3863,9 @@ def _enrich_attachments_with_url_intelligence(
 
         qr_findings: List[Dict[str, Any]] = []
         for payload in _unique_str_list(item.get("qr_payloads") or []):
-            finding = _build_qr_finding(decoded_payload=payload, link_lookup=link_lookup)
+            finding = _build_qr_finding(
+                decoded_payload=payload, link_lookup=link_lookup
+            )
             qr_findings.append(finding)
             finding_with_attachment = dict(finding)
             finding_with_attachment["attachment_filename"] = item.get("filename")
@@ -2604,8 +3874,12 @@ def _enrich_attachments_with_url_intelligence(
             if extracted_url:
                 decoded_qr_urls.append(str(extracted_url))
 
-        qr_malicious = [f for f in qr_findings if _safe_lower(f.get("verdict")) == "malicious"]
-        qr_suspicious = [f for f in qr_findings if _safe_lower(f.get("verdict")) == "suspicious"]
+        qr_malicious = [
+            f for f in qr_findings if _safe_lower(f.get("verdict")) == "malicious"
+        ]
+        qr_suspicious = [
+            f for f in qr_findings if _safe_lower(f.get("verdict")) == "suspicious"
+        ]
         if qr_malicious:
             final_score = max(final_score, 90)
             final_reasons.append("qr_payload_marked_malicious")
@@ -3167,6 +4441,25 @@ def _build_content_signal_block(content_analysis: Dict[str, Any]) -> Dict[str, A
         "decoded_qr_payloads": _unique_str_list(
             content_analysis.get("decoded_qr_payloads", []) or []
         ),
+        "html_url_occurrence_count": _coerce_int(
+            content_analysis.get("html_url_occurrence_count", 0)
+        ),
+        "html_url_count": _coerce_int(content_analysis.get("html_url_count", 0)),
+        "hidden_embedded_url_count": _coerce_int(
+            content_analysis.get("hidden_embedded_url_count", 0)
+        ),
+        "html_url_source_counts": content_analysis.get("html_url_source_counts", {}),
+        "html_url_verdict_counts": content_analysis.get("html_url_verdict_counts", {}),
+        "html_url_occurrences": [
+            row
+            for row in (content_analysis.get("html_url_occurrences") or [])
+            if isinstance(row, dict)
+        ],
+        "html_url_details": [
+            row
+            for row in (content_analysis.get("html_url_details") or [])
+            if isinstance(row, dict)
+        ],
         "qr_summary": content_analysis.get("qr_summary", {}),
     }
 
@@ -3197,7 +4490,8 @@ def _build_attachment_block(attachments: List[Dict[str, Any]]) -> Dict[str, Any]
     risky = [
         a
         for a in attachments
-        if _safe_lower((a.get("verdict") or {}).get("label")) in {"suspicious", "malicious"}
+        if _safe_lower((a.get("verdict") or {}).get("label"))
+        in {"suspicious", "malicious"}
         or a.get("is_double_extension")
         or a.get("is_macro_enabled")
         or a.get("is_archive")
@@ -3317,6 +4611,10 @@ async def analyze_email(
 
     all_links = _collect_candidate_links(headers, body, email_text, content_analysis)
     enriched = await enrich_links_async(all_links, sender_brand=sender_brand)
+    enriched = _annotate_enriched_links_with_html_context(
+        enriched,
+        body.get("html_url_occurrences") or [],
+    )
     link_risks = compute_link_risks(enriched, {})
 
     attachment_intelligence = _enrich_attachments_with_url_intelligence(
@@ -3341,7 +4639,9 @@ async def analyze_email(
     content_analysis["quishing_hints"] = _unique_str_list(
         attachment_intelligence.get("quishing_hints") or []
     )
-    decoded_qr_payloads = _unique_str_list(content_analysis.get("decoded_qr_payloads") or [])
+    decoded_qr_payloads = _unique_str_list(
+        content_analysis.get("decoded_qr_payloads") or []
+    )
 
     scores = compute_composite_score(
         ai_text,
@@ -3365,6 +4665,60 @@ async def analyze_email(
         domain_check_raw if isinstance(domain_check_raw, dict) else {}
     )
     link_risks = compute_link_risks(enriched, domain_check)
+
+    (
+        html_url_occurrences,
+        html_url_details,
+        html_source_counts,
+    ) = _enrich_html_urls_with_intelligence(
+        html_url_occurrences=body.get("html_url_occurrences") or [],
+        link_risks=link_risks,
+    )
+    content_analysis["html_url_occurrences"] = html_url_occurrences
+    content_analysis["html_url_details"] = html_url_details
+    content_analysis["html_url_source_counts"] = html_source_counts
+    content_analysis["html_url_occurrence_count"] = len(html_url_occurrences)
+    content_analysis["html_url_count"] = len(html_url_details)
+    content_analysis["hidden_embedded_url_count"] = sum(
+        1
+        for row in html_url_details
+        if isinstance(row, dict) and bool(row.get("is_hidden"))
+    )
+    content_analysis["html_url_verdict_counts"] = {
+        "malicious": sum(
+            1
+            for row in html_url_details
+            if isinstance(row, dict) and _safe_lower(row.get("verdict")) == "malicious"
+        ),
+        "suspicious": sum(
+            1
+            for row in html_url_details
+            if isinstance(row, dict) and _safe_lower(row.get("verdict")) == "suspicious"
+        ),
+        "benign": sum(
+            1
+            for row in html_url_details
+            if isinstance(row, dict)
+            and _safe_lower(row.get("verdict")) in {"benign", "safe"}
+        ),
+        "incomplete": sum(
+            1
+            for row in html_url_details
+            if isinstance(row, dict)
+            and _safe_lower(row.get("analysis_status"))
+            in {
+                "timeout",
+                "network_error",
+                "error",
+                "redirect_limit",
+                "skipped_low_value",
+                "skipped_group_limit",
+                "skipped_priority_budget",
+                "skipped_request_budget",
+            }
+        ),
+    }
+
     suspicious_link_entries = [x for x in link_risks if x.get("is_suspicious")]
     suspicious_link_urls = _unique_str_list(
         [x.get("url") for x in suspicious_link_entries]
