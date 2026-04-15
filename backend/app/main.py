@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import multiprocessing as mp
 import os
 import time
+import warnings
 from contextlib import asynccontextmanager, suppress
 from typing import Any, Dict, Optional
 
@@ -15,6 +17,15 @@ from app.analyzer import analyze_email
 from app.distilbert_model import initialize_distilbert_model, shutdown_distilbert_model
 
 logger = logging.getLogger(__name__)
+
+# Python 3.13 + reloader teardown can emit noisy semaphore leak warnings even
+# after resources are reclaimed. Keep shutdown logs clean and deterministic.
+warnings.filterwarnings(
+    "ignore",
+    message=r"resource_tracker: There appear to be \d+ leaked semaphore objects to clean up at shutdown",
+    category=UserWarning,
+    module=r"multiprocessing\.resource_tracker",
+)
 
 # ---------------------------------------------------------------------
 # Configuration
@@ -106,6 +117,23 @@ def _model_info(app: FastAPI) -> Dict[str, Any]:
         ),
         "load_error": getattr(model, "load_error", None) if model is not None else None,
     }
+
+
+def _cleanup_multiprocessing_children() -> None:
+    """Best-effort cleanup for child processes created by runtime dependencies."""
+    try:
+        children = mp.active_children()
+    except Exception:
+        return
+
+    for child in children:
+        try:
+            child.join(timeout=0.2)
+            if child.is_alive():
+                child.terminate()
+                child.join(timeout=0.5)
+        except Exception:
+            continue
 
 
 async def _load_model(app: FastAPI) -> None:
@@ -271,6 +299,7 @@ async def lifespan(app: FastAPI):
                 await task
 
         shutdown_distilbert_model()
+        await asyncio.to_thread(_cleanup_multiprocessing_children)
 
 
 # ---------------------------------------------------------------------

@@ -71,6 +71,15 @@ except Exception as exc:  # pragma: no cover
     torch = None  # type: ignore
     logger.warning("PyTorch unavailable: %s", exc)
 
+if torch is not None:
+    try:
+        import torch.multiprocessing as torch_mp  # type: ignore
+
+        # Prefer file-system backed sharing to reduce semaphore pressure.
+        torch_mp.set_sharing_strategy("file_system")
+    except Exception:
+        pass
+
 try:
     from transformers import AutoModelForSequenceClassification, AutoTokenizer  # type: ignore
 except Exception as exc:  # pragma: no cover
