@@ -6,6 +6,7 @@ import ipaddress
 import io
 import json
 import logging
+import os
 import re
 import uuid
 from datetime import datetime, timezone
@@ -42,6 +43,7 @@ from app.utils import (
     is_ip_url,
     is_plain_http,
     is_shortener,
+    normalize_url,
     parse_attachments_from_raw,
     qr_payload_seems_phishy,
     try_decode_qr_from_image_bytes,
@@ -85,6 +87,101 @@ MAX_RECOMMENDATIONS_DEFAULT = 5
 LINK_SUSPICIOUS_SCORE_THRESHOLD = 35
 SMALL_FILE_BYTES = 10 * 1024
 LARGE_FILE_BYTES = 10 * 1024 * 1024
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        return int(float(raw))
+    except Exception:
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        return float(raw)
+    except Exception:
+        return default
+
+
+URL_ANALYSIS_MAX_CONCURRENT = max(1, _env_int("URL_ANALYSIS_MAX_CONCURRENT", 8))
+URL_ANALYSIS_PER_URL_TIMEOUT_SECONDS = max(
+    0.5,
+    _env_float("URL_ANALYSIS_PER_URL_TIMEOUT_SECONDS", 3.0),
+)
+URL_ANALYSIS_REQUEST_TIMEOUT_SECONDS = max(
+    1.0,
+    _env_float("URL_ANALYSIS_REQUEST_TIMEOUT_SECONDS", 8.0),
+)
+URL_ANALYSIS_MAX_LIVE_URLS = max(1, _env_int("URL_ANALYSIS_MAX_LIVE_URLS", 20))
+URL_ANALYSIS_MAX_PER_GROUP = max(1, _env_int("URL_ANALYSIS_MAX_PER_GROUP", 3))
+URL_ANALYSIS_LOW_VALUE_SKIP_THRESHOLD = max(
+    1,
+    _env_int("URL_ANALYSIS_LOW_VALUE_SKIP_THRESHOLD", 12),
+)
+
+LOW_VALUE_PATH_SUFFIXES = {
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".svg",
+    ".ico",
+    ".css",
+    ".js",
+    ".woff",
+    ".woff2",
+    ".ttf",
+}
+
+LOW_VALUE_PATH_HINTS = {
+    "/unsubscribe",
+    "/tracking",
+    "/track",
+    "/pixel",
+    "/open",
+    "/ls/click",
+    "/wf/open",
+    "/cdn-cgi/",
+}
+
+HIGH_VALUE_SIGNAL_TAGS = {
+    "blacklisted",
+    "suspicious_tld",
+    "ip",
+    "brand_squat",
+    "brand_impersonation",
+    "phishing_bait",
+    "credential_lure",
+}
+
+TRACKING_PATH_PREFIXES = {
+    "/ls/click",
+    "/wf/open",
+    "/track",
+    "/click",
+    "/f/a/",
+    "/f/r/",
+    "/c/",
+    "/r/",
+    "/redirect/",
+}
+
+TRACKING_SEGMENT_HEADS = {"c", "r", "rd", "l", "link", "redirect", "out"}
+
+TRACKING_HOST_PREFIXES = {
+    "track.",
+    "tracking.",
+    "trk.",
+    "click.",
+    "links.",
+}
 
 
 def _load_analyze_config() -> Dict[str, Any]:
@@ -1296,6 +1393,194 @@ def _collect_candidate_links(
     return _normalize_url_list(candidates)
 
 
+def _collect_static_link_signals(
+    url: str,
+    sender_brand: Optional[str],
+) -> Tuple[List[str], List[str]]:
+    tags: List[str] = []
+    reasons: List[str] = []
+
+    if is_plain_http(url):
+        tags.append("http")
+        reasons.append("plain_http")
+    if is_ip_url(url):
+        tags.append("ip")
+        reasons.append("ip_address")
+    if is_shortener(url):
+        tags.append("short")
+        reasons.append("shortener")
+    if has_suspicious_tld(url):
+        tags.append("suspicious_tld")
+        reasons.append("suspicious_tld")
+    if is_blacklisted_domain(url):
+        tags.append("blacklisted")
+        reasons.append("blacklisted")
+
+    try:
+        det = detect_suspicious_domain(url, sender_brand) if sender_brand else {}
+        for tag in det.get("tags", []) or []:
+            if tag not in tags:
+                tags.append(tag)
+        for reason in det.get("reasons", []) or []:
+            if reason not in reasons:
+                reasons.append(reason)
+    except Exception:
+        logger.debug("Static suspicious-domain check failed", exc_info=True)
+
+    phishing_tags, phishing_reasons = _detect_phishing_style_url(url)
+    for tag in phishing_tags:
+        if tag not in tags:
+            tags.append(tag)
+    for reason in phishing_reasons:
+        if reason not in reasons:
+            reasons.append(reason)
+
+    return _unique_preserve(tags), _unique_preserve(reasons)
+
+
+def _looks_like_tracking_redirect_path(path: str) -> bool:
+    normalized_path = _safe_lower(path)
+    if not normalized_path:
+        return False
+
+    if any(normalized_path.startswith(prefix) for prefix in TRACKING_PATH_PREFIXES):
+        return True
+
+    segments = [segment for segment in normalized_path.split("/") if segment]
+    if len(segments) < 2:
+        return False
+
+    if segments[0] not in TRACKING_SEGMENT_HEADS:
+        return False
+
+    token = segments[1]
+    if len(token) < 24:
+        return False
+    return bool(re.fullmatch(r"[a-z0-9_-]+", token))
+
+
+def _looks_like_tracking_host(host: str) -> bool:
+    normalized_host = _safe_lower(host)
+    if not normalized_host:
+        return False
+    return any(normalized_host.startswith(prefix) for prefix in TRACKING_HOST_PREFIXES)
+
+
+def _looks_like_low_value_url(url: str) -> bool:
+    parsed = urlsplit(_safe_str(url))
+    host = _safe_lower(parsed.hostname)
+    path = _safe_lower(parsed.path)
+    query = _safe_lower(parsed.query)
+    joined = f"{path}?{query}"
+
+    if _looks_like_tracking_redirect_path(path):
+        return True
+
+    if _looks_like_tracking_host(host) and (
+        path.startswith("/f/a/")
+        or path.startswith("/f/r/")
+        or len(path) > 48
+    ):
+        return True
+
+    if any(path.endswith(suffix) for suffix in LOW_VALUE_PATH_SUFFIXES):
+        return True
+    if any(hint in path for hint in LOW_VALUE_PATH_HINTS):
+        return True
+    if any(host.startswith(prefix) for prefix in {"img.", "cdn.", "static.", "assets."}):
+        return True
+    if "utm_" in query and not any(
+        keyword in joined
+        for keyword in {
+            "login",
+            "signin",
+            "verify",
+            "password",
+            "auth",
+            "account",
+            "payment",
+            "wallet",
+        }
+    ):
+        return True
+    return False
+
+
+def _compute_live_priority_score(
+    *,
+    url: str,
+    tags: List[str],
+    reasons: List[str],
+    whitelisted: bool,
+) -> int:
+    score = 0
+    tag_set = {_safe_lower(tag) for tag in tags}
+    reason_set = {_safe_lower(reason) for reason in reasons}
+    joined = _safe_lower(url)
+
+    if "blacklisted" in tag_set:
+        return 100
+    if "ip" in tag_set:
+        score += 30
+    if "suspicious_tld" in tag_set:
+        score += 20
+    if "short" in tag_set:
+        score += 12
+    if tag_set.intersection(HIGH_VALUE_SIGNAL_TAGS):
+        score += 20
+    if reason_set.intersection({"lookalike", "credential_path", "credential_lure_combo"}):
+        score += 18
+    parsed = urlsplit(_safe_str(url))
+    lure_text = _safe_lower(parsed.path)
+    if any(token in lure_text for token in {"login", "verify", "password", "auth"}):
+        score += 12
+
+    if whitelisted:
+        score -= 12
+    if _looks_like_low_value_url(url) and not tag_set.intersection(HIGH_VALUE_SIGNAL_TAGS):
+        score -= 20
+
+    return score
+
+
+def _analysis_group_key(url: str) -> str:
+    parsed = urlsplit(_safe_str(url))
+    host = _safe_lower(parsed.hostname)
+    path = _safe_lower(parsed.path)
+
+    if _looks_like_tracking_redirect_path(path) or _looks_like_tracking_host(host):
+        return f"{host}|tracking"
+
+    if any(path.endswith(suffix) for suffix in LOW_VALUE_PATH_SUFFIXES):
+        return f"{host}|asset"
+
+    if not path:
+        return f"{host}|/"
+
+    first = [segment for segment in path.split("/") if segment][:2]
+    grouped_path = "/" + "/".join(first) if first else "/"
+    return f"{host}|{grouped_path}"
+
+
+def _build_skipped_live_analysis(
+    *,
+    url: str,
+    normalized_url: str,
+    status: str,
+    summary: str,
+) -> Dict[str, Any]:
+    return {
+        "original_url": url,
+        "normalized_url": normalized_url,
+        "analysis_status": status,
+        "analysis_error": summary,
+        "risk_score": 0,
+        "verdict": "safe",
+        "evidence": [],
+        "summary": summary,
+    }
+
+
 def enrich_links(
     links: List[str], sender_brand: Optional[str] = None
 ) -> List[Dict[str, Any]]:
@@ -1396,88 +1681,196 @@ def enrich_links(
 async def enrich_links_async(
     links: List[str], sender_brand: Optional[str] = None
 ) -> List[Dict[str, Any]]:
-
     if not links:
         return []
 
-    # Limit to max number of links to analyze
     links_to_process = (links or [])[:MAX_SUGGESTION_INPUT_LINKS]
     if not links_to_process:
         return []
 
-    # Perform concurrent URL analysis with deduplication and per-URL timeout
-    logger.debug(
-        "Starting concurrent analysis of %d URLs (max10s per URL, max 10 concurrent)",
+    entries: List[Dict[str, Any]] = []
+    first_entry_by_normalized: Dict[str, Dict[str, Any]] = {}
+    ordered_unique_normalized: List[str] = []
+
+    for url in links_to_process:
+        normalized_url = normalize_url(url or "")
+        domain = get_domain(url)
+        tags, reasons = _collect_static_link_signals(url, sender_brand)
+
+        whitelisted = False
+        try:
+            if domain and is_domain_whitelisted(domain):
+                whitelisted = True
+                tags = [tag for tag in tags if tag != "blacklisted"]
+                if "whitelisted_domain" not in reasons:
+                    reasons.append("whitelisted_domain")
+        except Exception:
+            logger.debug("Domain whitelist check failed", exc_info=True)
+
+        entry = {
+            "url": url,
+            "normalized_url": normalized_url,
+            "domain": domain,
+            "tags": _unique_preserve(tags),
+            "reasons": _unique_preserve(reasons),
+            "whitelisted": whitelisted,
+        }
+        entries.append(entry)
+
+        if normalized_url and normalized_url not in first_entry_by_normalized:
+            first_entry_by_normalized[normalized_url] = entry
+            ordered_unique_normalized.append(normalized_url)
+
+    priority_rows: List[Dict[str, Any]] = []
+    skipped_low_value_norms: Set[str] = set()
+    group_frequency: Dict[str, int] = {}
+    group_key_by_normalized: Dict[str, str] = {}
+
+    for normalized_url in ordered_unique_normalized:
+        item = first_entry_by_normalized[normalized_url]
+        group_key = _analysis_group_key(str(item.get("url") or normalized_url))
+        group_key_by_normalized[normalized_url] = group_key
+        group_frequency[group_key] = group_frequency.get(group_key, 0) + 1
+
+    for idx, normalized_url in enumerate(ordered_unique_normalized):
+        item = first_entry_by_normalized[normalized_url]
+        tags = list(item.get("tags") or [])
+        reasons = list(item.get("reasons") or [])
+        whitelisted = bool(item.get("whitelisted"))
+        priority_score = _compute_live_priority_score(
+            url=str(item.get("url") or ""),
+            tags=tags,
+            reasons=reasons,
+            whitelisted=whitelisted,
+        )
+        high_value = (
+            bool({_safe_lower(tag) for tag in tags}.intersection(HIGH_VALUE_SIGNAL_TAGS))
+            or priority_score >= 18
+        )
+        low_value = _looks_like_low_value_url(str(item.get("url") or ""))
+        group_key = group_key_by_normalized.get(normalized_url, "")
+        tracking_group_low_value = low_value and group_key.endswith("|tracking")
+        repetitive_group_low_value = (
+            low_value
+            and group_frequency.get(group_key, 0) > URL_ANALYSIS_MAX_PER_GROUP
+        )
+
+        if tracking_group_low_value and not high_value:
+            skipped_low_value_norms.add(normalized_url)
+            continue
+
+        if (
+            len(ordered_unique_normalized) > URL_ANALYSIS_LOW_VALUE_SKIP_THRESHOLD
+            and low_value
+            and not high_value
+        ):
+            skipped_low_value_norms.add(normalized_url)
+            continue
+        if repetitive_group_low_value and not high_value:
+            skipped_low_value_norms.add(normalized_url)
+            continue
+
+        priority_rows.append(
+            {
+                "normalized_url": normalized_url,
+                "url": item.get("url") or normalized_url,
+                "score": priority_score,
+                "original_idx": idx,
+                "group_key": group_key,
+            }
+        )
+
+    priority_rows.sort(key=lambda row: (-int(row["score"]), int(row["original_idx"])))
+
+    selected_rows: List[Dict[str, Any]] = []
+    deferred_norms: Set[str] = set()
+    deferred_group_limit_norms: Set[str] = set()
+    group_counts: Dict[str, int] = {}
+
+    for row in priority_rows:
+        normalized = str(row.get("normalized_url") or "")
+        if not normalized:
+            continue
+
+        group_key = str(row.get("group_key") or "")
+        group_count = group_counts.get(group_key, 0)
+        if group_key and group_count >= URL_ANALYSIS_MAX_PER_GROUP:
+            deferred_norms.add(normalized)
+            deferred_group_limit_norms.add(normalized)
+            continue
+
+        if len(selected_rows) >= URL_ANALYSIS_MAX_LIVE_URLS:
+            deferred_norms.add(normalized)
+            continue
+
+        selected_rows.append(row)
+        if group_key:
+            group_counts[group_key] = group_count + 1
+
+    selected_urls = [str(row["url"]) for row in selected_rows if row.get("url")]
+    logger.info(
+        "URL scheduling: observed=%d unique=%d selected_live=%d skipped_low_value=%d deferred=%d",
         len(links_to_process),
-    )
-    live_analyses = await analyze_urls_concurrent(
-        links_to_process,
-        sender_brand=sender_brand,
-        max_concurrent=5,
-        per_url_timeout_seconds=5.0,
+        len(ordered_unique_normalized),
+        len(selected_urls),
+        len(skipped_low_value_norms),
+        len(deferred_norms),
     )
 
-    # Create a map of normalized URL -> analysis result for quick lookup
     live_analysis_map: Dict[str, Dict[str, Any]] = {}
-    for idx, url in enumerate(links_to_process):
-        if idx < len(live_analyses):
-            result = live_analyses[idx]
-            normalized = result.get("normalized_url", "")
+    if selected_urls:
+        live_analyses = await analyze_urls_concurrent(
+            selected_urls,
+            sender_brand=sender_brand,
+            max_concurrent=URL_ANALYSIS_MAX_CONCURRENT,
+            per_url_timeout_seconds=URL_ANALYSIS_PER_URL_TIMEOUT_SECONDS,
+            request_timeout_seconds=URL_ANALYSIS_REQUEST_TIMEOUT_SECONDS,
+        )
+        for result in live_analyses:
+            if not isinstance(result, dict):
+                continue
+            normalized = _safe_str(result.get("normalized_url") or "")
             if normalized:
                 live_analysis_map[normalized] = result
 
-    # Now enrich each link with static and live analysis
     enriched: List[Dict[str, Any]] = []
-    for url in links_to_process:
-        domain = get_domain(url)
-        tags: List[str] = []
-        reasons: List[str] = []
+    for entry in entries:
+        url = str(entry.get("url") or "")
+        domain = entry.get("domain")
+        tags = list(entry.get("tags") or [])
+        reasons = list(entry.get("reasons") or [])
+        normalized_url = str(entry.get("normalized_url") or "")
+        whitelisted = bool(entry.get("whitelisted"))
 
-        # Static analysis (fast, doesn't need network)
-        if is_plain_http(url):
-            tags.append("http")
-            reasons.append("plain_http")
-        if is_ip_url(url):
-            tags.append("ip")
-            reasons.append("ip_address")
-        if is_shortener(url):
-            tags.append("short")
-            reasons.append("shortener")
-        if has_suspicious_tld(url):
-            tags.append("suspicious_tld")
-            reasons.append("suspicious_tld")
-        if is_blacklisted_domain(url):
-            tags.append("blacklisted")
-            reasons.append("blacklisted")
-
-        try:
-            det = detect_suspicious_domain(url, sender_brand) if sender_brand else {}
-            for t in det.get("tags", []) or []:
-                if t not in tags:
-                    tags.append(t)
-            for r in det.get("reasons", []) or []:
-                if r not in reasons:
-                    reasons.append(r)
-        except Exception:
-            det = {}
-
-        phishing_tags, phishing_reasons = _detect_phishing_style_url(url)
-        for t in phishing_tags:
-            if t not in tags:
-                tags.append(t)
-        for r in phishing_reasons:
-            if r not in reasons:
-                reasons.append(r)
-
-        # Get live analysis result (already analyzed concurrently above)
-        from app.utils import normalize_url
-
-        normalized_url = normalize_url(url or "")
         live_analysis = live_analysis_map.get(normalized_url, {})
-
-        # If not found in map, try to analyze individually (shouldn't happen normally)
-        if not live_analysis:
-            live_analysis = analyze_url_live(url, sender_brand=sender_brand)
+        if not live_analysis and normalized_url in skipped_low_value_norms:
+            live_analysis = _build_skipped_live_analysis(
+                url=url,
+                normalized_url=normalized_url,
+                status="skipped_low_value",
+                summary="Live check skipped for low-value URL to preserve latency.",
+            )
+        elif not live_analysis and normalized_url in deferred_group_limit_norms:
+            live_analysis = _build_skipped_live_analysis(
+                url=url,
+                normalized_url=normalized_url,
+                status="skipped_group_limit",
+                summary="Live check skipped because similar tracking URLs reached group cap.",
+            )
+        elif not live_analysis and normalized_url in deferred_norms:
+            live_analysis = _build_skipped_live_analysis(
+                url=url,
+                normalized_url=normalized_url,
+                status="skipped_priority_budget",
+                summary="Live check deferred because URL priority budget was exhausted.",
+            )
+        elif not live_analysis:
+            live_analysis = _build_skipped_live_analysis(
+                url=url,
+                normalized_url=normalized_url,
+                status="error",
+                summary="URL analysis unavailable; static checks applied.",
+            )
 
         live_evidence = live_analysis.get("evidence", []) or []
         live_verdict = _safe_lower(live_analysis.get("verdict"))
@@ -1506,16 +1899,6 @@ async def enrich_links_async(
                     tags.append(tag)
         if live_summary:
             reasons.append(live_summary)
-
-        whitelisted = False
-        try:
-            if domain and is_domain_whitelisted(domain):
-                whitelisted = True
-                tags = [t for t in tags if t != "blacklisted"]
-                if "whitelisted_domain" not in reasons:
-                    reasons.append("whitelisted_domain")
-        except Exception:
-            pass
 
         enriched.append(
             {
@@ -2308,7 +2691,7 @@ async def analyze_email(
                 )
 
     # Run blocking AI prediction in thread pool
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
     ai_prediction = await loop.run_in_executor(
         None,
         _compute_ai_prediction_threadsafe,
@@ -2373,16 +2756,6 @@ async def analyze_email(
         suspicious_link_urls = _unique_str_list(
             [x.get("url") for x in suspicious_link_entries]
         )
-
-    try:
-        _ = _normalize_url_list(
-            flag_suspicious_links(
-                " ".join(all_links + decoded_qr_payloads),
-                sender_brand=sender_brand,
-            )
-        )
-    except Exception:
-        pass
 
     header_spoof = _call_header_spoof(
         headers.get("from"),
