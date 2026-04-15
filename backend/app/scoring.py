@@ -683,23 +683,35 @@ def analyze_attachment_signals(attachments: Optional[List[Any]]) -> Dict[str, An
             payload = att.get("payload_bytes") or b""
             qr_payloads = list(att.get("qr_payloads") or [])
             qr_detected = bool(att.get("qr_detected") or qr_payloads)
-            qr_phishy = bool(
-                att.get("qr_phishy")
-                or any(qr_payload_seems_phishy(p) for p in qr_payloads)
+            qr_findings = list(att.get("qr_findings") or [])
+            qr_suspicious = any(
+                _safe_lower((f or {}).get("verdict")) in {"suspicious", "malicious"}
+                for f in qr_findings
+                if isinstance(f, dict)
             )
+            qr_phishy = bool(att.get("qr_phishing_risk") or qr_suspicious)
             is_inline = bool(att.get("is_inline"))
             is_attachment = bool(att.get("is_attachment", True))
             size = _safe_int(att.get("size", 0), 0)
+            url_analysis_results = list(att.get("url_analysis_results") or [])
+            verdict_obj = att.get("verdict") if isinstance(att.get("verdict"), dict) else {}
+            attachment_verdict = _safe_lower(verdict_obj.get("label"))
+            attachment_verdict_score = _safe_int(verdict_obj.get("score", 0), 0)
         else:
             filename = str(att or "")
             content_type = ""
             payload = b""
             qr_payloads = []
+            qr_findings = []
+            qr_suspicious = False
             qr_detected = False
             qr_phishy = False
             is_inline = False
             is_attachment = True
             size = 0
+            url_analysis_results = []
+            attachment_verdict = ""
+            attachment_verdict_score = 0
 
         ext = _file_extension(filename)
         name_l = filename.lower()
@@ -735,9 +747,42 @@ def analyze_attachment_signals(attachments: Optional[List[Any]]) -> Dict[str, An
         if size and size < 2_048 and not safe_small:
             score = min(100, score + 5)
         if qr_detected:
-            score = max(score, 60)
+            score = max(score, 20)
+        if qr_suspicious:
+            score = max(score, 52)
         if qr_phishy:
-            score = max(score, 85)
+            score = max(score, 60)
+
+        malicious_url_count = sum(
+            1
+            for row in url_analysis_results
+            if isinstance(row, dict) and _safe_lower(row.get("verdict")) == "malicious"
+        )
+        suspicious_url_count = sum(
+            1
+            for row in url_analysis_results
+            if isinstance(row, dict) and _safe_lower(row.get("verdict")) == "suspicious"
+        )
+        benign_url_count = sum(
+            1
+            for row in url_analysis_results
+            if isinstance(row, dict)
+            and _safe_lower(row.get("verdict")) in {"benign", "safe"}
+        )
+
+        if malicious_url_count > 0:
+            score = max(score, 90)
+        elif suspicious_url_count > 0:
+            score = max(score, 55)
+
+        if attachment_verdict_score > 0:
+            score = max(score, attachment_verdict_score)
+        elif attachment_verdict == "malicious":
+            score = max(score, 90)
+        elif attachment_verdict == "suspicious":
+            score = max(score, 55)
+        elif attachment_verdict in {"benign", "safe"} and benign_url_count:
+            score = min(score or 20, 24)
 
         if not score:
             if ext in {"pdf", "docx", "doc", "txt", "jpg", "jpeg", "png"}:
@@ -763,11 +808,17 @@ def analyze_attachment_signals(attachments: Optional[List[Any]]) -> Dict[str, An
             "qr_detected": qr_detected,
             "qr_phishing_risk": qr_phishy,
             "qr_payloads": qr_payloads,
+            "qr_findings": qr_findings,
+            "url_analysis_results": url_analysis_results,
+            "malicious_url_count": malicious_url_count,
+            "suspicious_url_count": suspicious_url_count,
+            "benign_url_count": benign_url_count,
+            "verdict": attachment_verdict,
             "score": clamp_score(score),
         }
         items.append(item)
         file_scores.append(clamp_score(score))
-        if qr_detected or qr_phishy:
+        if qr_detected or qr_phishy or qr_suspicious:
             qr_hits.append(item)
 
     avg = sum(file_scores) / len(file_scores) if file_scores else 0
@@ -777,10 +828,15 @@ def analyze_attachment_signals(attachments: Optional[List[Any]]) -> Dict[str, An
     qr_count = sum(1 for x in items if x.get("qr_detected"))
     qr_phishy_count = sum(1 for x in items if x.get("qr_phishing_risk"))
 
+    if any(_safe_lower(i.get("verdict")) == "malicious" for i in items):
+        attachment_score = max(attachment_score, 88)
+    elif any(_safe_lower(i.get("verdict")) == "suspicious" for i in items):
+        attachment_score = max(attachment_score, 55)
+
     if qr_phishy_count:
-        attachment_score = max(attachment_score, 90)
+        attachment_score = max(attachment_score, 72)
     elif qr_count:
-        attachment_score = max(attachment_score, 60)
+        attachment_score = max(attachment_score, 22)
 
     return {
         "score": attachment_score,

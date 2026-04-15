@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import uuid
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from email import message_from_bytes, message_from_string
@@ -23,7 +24,6 @@ from difflib import SequenceMatcher
 
 from app.nlp_rules import (
     extract_links,
-    flag_suspicious_links,
     has_suspicious_tld,
     is_blacklisted_domain,
 )
@@ -76,6 +76,11 @@ try:
 except Exception:  # pragma: no cover - optional dependency
     zbar_decode = None  # type: ignore[assignment]
 
+try:
+    from pypdf import PdfReader  # type: ignore
+except Exception:  # pragma: no cover - optional dependency
+    PdfReader = None  # type: ignore[assignment]
+
 logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).resolve().parent.parent / "data"
@@ -87,6 +92,41 @@ MAX_RECOMMENDATIONS_DEFAULT = 5
 LINK_SUSPICIOUS_SCORE_THRESHOLD = 35
 SMALL_FILE_BYTES = 10 * 1024
 LARGE_FILE_BYTES = 10 * 1024 * 1024
+MAX_ATTACHMENT_TEXT_PREVIEW_BYTES = 128 * 1024
+MAX_ATTACHMENT_TEXT_PREVIEW_CHARS = 600
+MAX_ATTACHMENT_BINARY_PARSE_BYTES = 5 * 1024 * 1024
+MAX_ATTACHMENT_PDF_PAGES = 5
+
+TEXT_ATTACHMENT_CONTENT_TYPES = {
+    "text/plain",
+    "text/html",
+    "text/csv",
+    "text/xml",
+    "application/json",
+    "application/xml",
+    "application/x-www-form-urlencoded",
+}
+
+TEXT_ATTACHMENT_EXTENSIONS = {
+    "txt",
+    "csv",
+    "json",
+    "xml",
+    "html",
+    "htm",
+    "md",
+    "eml",
+    "log",
+}
+
+DOCX_ATTACHMENT_CONTENT_TYPES = {
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/msword",
+}
+
+PDF_ATTACHMENT_CONTENT_TYPES = {
+    "application/pdf",
+}
 
 
 def _env_int(name: str, default: int) -> int:
@@ -414,6 +454,148 @@ def _normalize_qr_payload(candidate: str) -> Optional[str]:
     cleaned = unescape(raw).strip()
     cleaned = _WS_RE.sub(" ", cleaned)
     return cleaned or None
+
+
+def _looks_like_text_attachment(content_type: str, file_ext: str) -> bool:
+    ctype = _safe_lower(content_type).split(";", 1)[0].strip()
+    ext = _safe_lower(file_ext).lstrip(".")
+    if ctype.startswith("text/"):
+        return True
+    if ctype in TEXT_ATTACHMENT_CONTENT_TYPES:
+        return True
+    return bool(ext and ext in TEXT_ATTACHMENT_EXTENSIONS)
+
+
+def _looks_like_docx_attachment(content_type: str, file_ext: str) -> bool:
+    ctype = _safe_lower(content_type).split(";", 1)[0].strip()
+    ext = _safe_lower(file_ext).lstrip(".")
+    return ctype in DOCX_ATTACHMENT_CONTENT_TYPES or ext == "docx"
+
+
+def _looks_like_pdf_attachment(content_type: str, file_ext: str) -> bool:
+    ctype = _safe_lower(content_type).split(";", 1)[0].strip()
+    ext = _safe_lower(file_ext).lstrip(".")
+    return ctype in PDF_ATTACHMENT_CONTENT_TYPES or ext == "pdf"
+
+
+def _extract_docx_text_preview(payload: bytes) -> Optional[str]:
+    if not payload or len(payload) > MAX_ATTACHMENT_BINARY_PARSE_BYTES:
+        return None
+
+    try:
+        with zipfile.ZipFile(io.BytesIO(payload), "r") as archive:
+            xml_payload = archive.read("word/document.xml")
+    except Exception:
+        return None
+
+    decoded = xml_payload.decode("utf-8", errors="replace")
+    preview_text = _TAG_STRIP_RE.sub(" ", decoded)
+    preview_text = unescape(preview_text)
+    preview_text = _WS_RE.sub(" ", preview_text).strip()
+    if not preview_text:
+        return None
+    return preview_text[:MAX_ATTACHMENT_TEXT_PREVIEW_CHARS]
+
+
+def _extract_pdf_text_preview(payload: bytes) -> Optional[str]:
+    if PdfReader is None:
+        return None
+    if not payload or len(payload) > MAX_ATTACHMENT_BINARY_PARSE_BYTES:
+        return None
+
+    try:
+        reader = PdfReader(io.BytesIO(payload))
+    except Exception:
+        return None
+
+    text_chunks: List[str] = []
+    for page in list(reader.pages)[:MAX_ATTACHMENT_PDF_PAGES]:
+        try:
+            extracted = page.extract_text() or ""
+        except Exception:
+            extracted = ""
+        extracted = _WS_RE.sub(" ", extracted).strip()
+        if extracted:
+            text_chunks.append(extracted)
+        if sum(len(chunk) for chunk in text_chunks) >= MAX_ATTACHMENT_TEXT_PREVIEW_CHARS * 2:
+            break
+
+    if not text_chunks:
+        return None
+    preview_text = _WS_RE.sub(" ", " ".join(text_chunks)).strip()
+    if not preview_text:
+        return None
+    return preview_text[:MAX_ATTACHMENT_TEXT_PREVIEW_CHARS]
+
+
+def _extract_attachment_text_preview(
+    payload: Optional[bytes],
+    *,
+    content_type: str,
+    file_ext: str,
+) -> Tuple[Optional[str], Optional[str]]:
+    if not isinstance(payload, (bytes, bytearray)):
+        return None, None
+    if not payload:
+        return None, None
+
+    raw = bytes(payload)
+
+    if _looks_like_text_attachment(content_type, file_ext):
+        if len(raw) > MAX_ATTACHMENT_TEXT_PREVIEW_BYTES:
+            return None, None
+        decoded: Optional[str] = None
+        for encoding in ("utf-8", "utf-8-sig", "latin-1"):
+            try:
+                decoded = raw.decode(encoding)
+                break
+            except Exception:
+                continue
+        if not decoded:
+            return None, None
+
+        ctype = _safe_lower(content_type)
+        preview_text = _strip_html_tags(decoded) if "html" in ctype else decoded
+        preview_text = _WS_RE.sub(" ", preview_text).strip()
+        if not preview_text:
+            return None, None
+        return preview_text[:MAX_ATTACHMENT_TEXT_PREVIEW_CHARS], "text_attachment"
+
+    if _looks_like_docx_attachment(content_type, file_ext):
+        preview_text = _extract_docx_text_preview(raw)
+        if preview_text:
+            return preview_text, "docx_xml"
+
+    if _looks_like_pdf_attachment(content_type, file_ext):
+        preview_text = _extract_pdf_text_preview(raw)
+        if preview_text:
+            return preview_text, "pdf_text"
+
+    return None, None
+
+
+def _build_attachment_content_summary(
+    *,
+    content_type: str,
+    file_ext: str,
+    size_bytes: Optional[int],
+    text_preview: Optional[str],
+    text_extraction_method: Optional[str],
+) -> str:
+    parts: List[str] = []
+    if content_type:
+        parts.append(content_type)
+    if file_ext:
+        parts.append(f".{file_ext}")
+    if isinstance(size_bytes, int) and size_bytes > 0:
+        parts.append(f"{size_bytes} bytes")
+
+    summary = ", ".join(parts) if parts else "attachment metadata available"
+    if text_preview and text_extraction_method:
+        return f"{summary}; text preview extracted via {text_extraction_method}"
+    if text_preview:
+        return f"{summary}; text preview extracted"
+    return summary
 
 
 def _looks_like_valid_image_bytes(image_bytes: bytes) -> bool:
@@ -889,6 +1071,35 @@ def _decode_qr_payloads_from_bytes(payload: bytes) -> List[str]:
     return _unique_str_list(normalized)
 
 
+def _build_detected_url_details(
+    url_candidates_by_source: Dict[str, Iterable[Any]],
+) -> Tuple[List[str], List[Dict[str, Any]]]:
+    ordered_urls: List[str] = []
+    source_map: Dict[str, Set[str]] = {}
+
+    for source, candidates in (url_candidates_by_source or {}).items():
+        source_name = _safe_lower(source)
+        for candidate in candidates or []:
+            normalized = _normalize_candidate_url(_safe_str(candidate))
+            if not normalized:
+                continue
+            if normalized not in source_map:
+                source_map[normalized] = set()
+                ordered_urls.append(normalized)
+            if source_name:
+                source_map[normalized].add(source_name)
+
+    details = [
+        {
+            "url": url,
+            "sources": sorted(list(source_map.get(url, set()))),
+            "source_count": len(source_map.get(url, set())),
+        }
+        for url in ordered_urls
+    ]
+    return ordered_urls, details
+
+
 def _extract_attachments_from_message(msg: Message) -> List[Dict[str, Any]]:
     attachments: List[Dict[str, Any]] = []
     try:
@@ -974,16 +1185,42 @@ def _normalize_attachment_record(att: Dict[str, Any]) -> Dict[str, Any]:
     size_anomaly = bool(
         size_int and (size_int < SMALL_FILE_BYTES or size_int > LARGE_FILE_BYTES)
     )
-
-    qr_phishing_risk = bool(any(qr_payload_seems_phishy(p) for p in qr_payloads))
-
     raw_bytes = payload if isinstance(payload, (bytes, bytearray)) else None
+
+    text_preview, text_extraction_method = _extract_attachment_text_preview(
+        raw_bytes,
+        content_type=content_type,
+        file_ext=file_ext,
+    )
+    text_urls = _extract_urls_from_text(text_preview or "") if text_preview else []
+    detected_urls, detected_url_details = _build_detected_url_details(
+        {
+            "qr_payload": qr_payloads,
+            "attachment_text_preview": text_urls,
+        }
+    )
+
+    qr_payload_heuristic_hits = [
+        payload_text for payload_text in qr_payloads if qr_payload_seems_phishy(payload_text)
+    ]
+    qr_phishing_risk = bool(qr_payload_heuristic_hits)
+
     sha256 = hashlib.sha256(raw_bytes).hexdigest() if raw_bytes else att.get("sha256")
     md5 = hashlib.md5(raw_bytes).hexdigest() if raw_bytes else att.get("md5")
+    content_summary = _build_attachment_content_summary(
+        content_type=content_type,
+        file_ext=file_ext,
+        size_bytes=size_int if size_int else None,
+        text_preview=text_preview,
+        text_extraction_method=text_extraction_method,
+    )
 
     return {
         "filename": filename or None,
         "content_type": content_type,
+        "content_summary": content_summary,
+        "extracted_text_preview": text_preview,
+        "extracted_text_source": text_extraction_method,
         "normalized": normalized,
         "extensions": exts,
         "file_ext": file_ext,
@@ -1000,8 +1237,12 @@ def _normalize_attachment_record(att: Dict[str, Any]) -> Dict[str, Any]:
         "sha256": sha256,
         "md5": md5,
         "qr_payloads": qr_payloads,
+        "qr_payload_heuristic_hits": qr_payload_heuristic_hits,
         "qr_detected": bool(att.get("qr_detected") or qr_payloads),
         "qr_phishing_risk": qr_phishing_risk,
+        "detected_urls": detected_urls,
+        "detected_url_details": detected_url_details,
+        "detected_url_count": len(detected_urls),
     }
 
 
@@ -1369,6 +1610,16 @@ def _collect_candidate_links(
 ) -> List[str]:
     raw_text = _extract_raw_email_text(raw_email)
     candidates: List[str] = []
+    attachment_urls: List[str] = []
+    attachment_text_previews: List[str] = []
+
+    for att in content_analysis.get("attachments") or []:
+        if not isinstance(att, dict):
+            continue
+        attachment_urls.extend(att.get("detected_urls") or [])
+        preview = _safe_str(att.get("extracted_text_preview") or "")
+        if preview:
+            attachment_text_previews.append(preview)
 
     for src in (
         headers.get("subject") or "",
@@ -1378,6 +1629,7 @@ def _collect_candidate_links(
         "\n".join(body.get("html_hrefs") or []),
         "\n".join(body.get("html_srcs") or []),
         "\n".join(content_analysis.get("decoded_qr_payloads") or []),
+        "\n".join(attachment_text_previews),
         (
             raw_text
             if not body.get("plain_text") and not body.get("html_visible_text")
@@ -1390,6 +1642,7 @@ def _collect_candidate_links(
     candidates.extend(
         _normalize_url_list(content_analysis.get("decoded_qr_payloads") or [])
     )
+    candidates.extend(_normalize_url_list(attachment_urls))
     return _normalize_url_list(candidates)
 
 
@@ -2096,6 +2349,338 @@ def _build_link_analysis_block(
     }
 
 
+def _verdict_rank(verdict: str) -> int:
+    normalized = _safe_lower(verdict)
+    if normalized == "malicious":
+        return 3
+    if normalized == "suspicious":
+        return 2
+    if normalized in {"benign", "safe"}:
+        return 1
+    return 0
+
+
+def _build_link_risk_lookup(link_risks: Sequence[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    lookup: Dict[str, Dict[str, Any]] = {}
+    for item in link_risks or []:
+        if not isinstance(item, dict):
+            continue
+        normalized = normalize_url(
+            _safe_str(item.get("url") or item.get("final_url") or "")
+        )
+        if not normalized:
+            continue
+
+        current = lookup.get(normalized)
+        if current is None:
+            lookup[normalized] = item
+            continue
+
+        existing_rank = _verdict_rank(current.get("verdict") or "")
+        next_rank = _verdict_rank(item.get("verdict") or "")
+        existing_score = _coerce_int(current.get("risk_score", 0), 0)
+        next_score = _coerce_int(item.get("risk_score", 0), 0)
+        if (next_rank, next_score) > (existing_rank, existing_score):
+            lookup[normalized] = item
+    return lookup
+
+
+def _serialize_url_intelligence(
+    *,
+    url: str,
+    risk_entry: Optional[Dict[str, Any]],
+    sources: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    normalized = normalize_url(url or "")
+    normalized_sources = _unique_str_list(sources or [])
+    if not risk_entry:
+        return {
+            "url": url,
+            "normalized_url": normalized,
+            "sources": normalized_sources,
+            "analysis_status": "not_observed",
+            "risk_score": 0,
+            "verdict": "unknown",
+            "summary": "URL was not observed by the live analysis pipeline.",
+            "final_url": normalized or url,
+            "redirect_count": 0,
+            "status_code": None,
+        }
+
+    return {
+        "url": url,
+        "normalized_url": normalized,
+        "sources": normalized_sources,
+        "analysis_status": _safe_lower(risk_entry.get("analysis_status") or "unknown"),
+        "risk_score": _coerce_int(risk_entry.get("risk_score", 0), 0),
+        "verdict": _safe_lower(risk_entry.get("verdict") or "unknown"),
+        "summary": _safe_str(risk_entry.get("summary") or ""),
+        "final_url": _safe_str(risk_entry.get("final_url") or normalized or url),
+        "redirect_count": _coerce_int(risk_entry.get("redirect_count", 0), 0),
+        "status_code": risk_entry.get("status_code"),
+    }
+
+
+def _attachment_metadata_risk(att: Dict[str, Any]) -> Tuple[int, List[str]]:
+    reasons: List[str] = []
+    score = 0
+
+    if att.get("is_double_extension"):
+        score = max(score, 95)
+        reasons.append("double_extension")
+    if att.get("is_macro_enabled"):
+        score = max(score, 90)
+        reasons.append("macro_enabled")
+    if att.get("is_archive"):
+        score = max(score, 42)
+        reasons.append("archive_attachment")
+    if att.get("archive_suspicious_keyword"):
+        score = max(score, 68)
+        reasons.append("archive_with_suspicious_keyword")
+    if att.get("suspicious_keywords"):
+        score = min(100, score + 10)
+        reasons.append("suspicious_filename_keywords")
+    if att.get("size_anomaly"):
+        score = min(100, score + 6)
+        reasons.append("size_anomaly")
+    if att.get("qr_detected"):
+        score = min(100, score + 8)
+        reasons.append("qr_detected")
+
+    if not score:
+        score = 8
+        reasons.append("low_metadata_risk")
+
+    return score, _unique_str_list(reasons)
+
+
+def _score_to_verdict(score: int) -> str:
+    if score >= 70:
+        return "malicious"
+    if score >= LINK_SUSPICIOUS_SCORE_THRESHOLD:
+        return "suspicious"
+    return "benign"
+
+
+def _build_qr_finding(
+    *,
+    decoded_payload: str,
+    link_lookup: Dict[str, Dict[str, Any]],
+) -> Dict[str, Any]:
+    extracted_url = _normalize_candidate_url(decoded_payload)
+    heuristic_hit = qr_payload_seems_phishy(decoded_payload)
+    url_intel = None
+    score = 8
+    reasons: List[str] = []
+
+    if extracted_url:
+        url_intel = _serialize_url_intelligence(
+            url=extracted_url,
+            risk_entry=link_lookup.get(normalize_url(extracted_url)),
+            sources=["qr_payload"],
+        )
+        url_verdict = _safe_lower(url_intel.get("verdict"))
+        url_score = _coerce_int(url_intel.get("risk_score", 0), 0)
+        if url_verdict == "malicious":
+            score = max(score, 90)
+            reasons.append("qr_url_marked_malicious")
+        elif url_verdict == "suspicious":
+            score = max(score, 58)
+            reasons.append("qr_url_marked_suspicious")
+        elif url_verdict in {"benign", "safe"}:
+            score = max(score, 12)
+            reasons.append("qr_url_marked_safe")
+        elif url_score > 0:
+            score = max(score, min(65, url_score))
+            reasons.append("qr_url_has_partial_risk_signal")
+
+    if heuristic_hit and score < LINK_SUSPICIOUS_SCORE_THRESHOLD:
+        score = max(score, 32)
+        reasons.append("qr_payload_keyword_heuristic")
+
+    verdict = _score_to_verdict(score)
+    return {
+        "decoded_payload": decoded_payload,
+        "extracted_url": extracted_url,
+        "url_analysis": url_intel,
+        "risk_score": score,
+        "verdict": verdict,
+        "reasons": _unique_str_list(reasons),
+    }
+
+
+def _enrich_attachments_with_url_intelligence(
+    *,
+    attachments: Sequence[Dict[str, Any]],
+    link_risks: Sequence[Dict[str, Any]],
+) -> Dict[str, Any]:
+    link_lookup = _build_link_risk_lookup(link_risks)
+    enriched_items: List[Dict[str, Any]] = []
+    all_qr_findings: List[Dict[str, Any]] = []
+    decoded_qr_urls: List[str] = []
+
+    for att in attachments or []:
+        item = dict(att or {})
+        detected_urls = _normalize_url_list(item.get("detected_urls") or [])
+        source_by_url: Dict[str, Set[str]] = {}
+        for row in item.get("detected_url_details") or []:
+            if not isinstance(row, dict):
+                continue
+            normalized = normalize_url(_safe_str(row.get("url") or ""))
+            if not normalized:
+                continue
+            source_by_url.setdefault(normalized, set()).update(
+                _unique_str_list(row.get("sources") or [])
+            )
+
+        # Keep backward compatibility when older records only provide URL lists.
+        if not detected_urls:
+            fallback_urls, fallback_details = _build_detected_url_details(
+                {
+                    "qr_payload": item.get("qr_payloads") or [],
+                    "attachment_text_preview": item.get("detected_urls") or [],
+                }
+            )
+            detected_urls = fallback_urls
+            for row in fallback_details:
+                normalized = normalize_url(_safe_str(row.get("url") or ""))
+                if not normalized:
+                    continue
+                source_by_url.setdefault(normalized, set()).update(
+                    _unique_str_list(row.get("sources") or [])
+                )
+
+        detected_url_details = [
+            {
+                "url": url,
+                "sources": sorted(list(source_by_url.get(normalize_url(url), set()))),
+                "source_count": len(source_by_url.get(normalize_url(url), set())),
+            }
+            for url in detected_urls
+        ]
+        url_analysis_results = [
+            _serialize_url_intelligence(
+                url=url,
+                risk_entry=link_lookup.get(normalize_url(url)),
+                sources=sorted(list(source_by_url.get(normalize_url(url), set()))),
+            )
+            for url in detected_urls
+        ]
+
+        malicious_urls = [
+            x for x in url_analysis_results if _safe_lower(x.get("verdict")) == "malicious"
+        ]
+        suspicious_urls = [
+            x for x in url_analysis_results if _safe_lower(x.get("verdict")) == "suspicious"
+        ]
+        benign_urls = [
+            x
+            for x in url_analysis_results
+            if _safe_lower(x.get("verdict")) in {"benign", "safe"}
+        ]
+
+        metadata_score, metadata_reasons = _attachment_metadata_risk(item)
+        final_score = metadata_score
+        final_reasons: List[str] = list(metadata_reasons)
+
+        if malicious_urls:
+            final_score = max(final_score, 90)
+            final_reasons.append("attachment_url_marked_malicious")
+        elif suspicious_urls:
+            final_score = max(final_score, 58)
+            final_reasons.append("attachment_url_marked_suspicious")
+        elif detected_urls and benign_urls and len(benign_urls) == len(detected_urls):
+            final_score = min(final_score, 24)
+            final_reasons.append("all_attachment_urls_marked_safe")
+
+        qr_findings: List[Dict[str, Any]] = []
+        for payload in _unique_str_list(item.get("qr_payloads") or []):
+            finding = _build_qr_finding(decoded_payload=payload, link_lookup=link_lookup)
+            qr_findings.append(finding)
+            finding_with_attachment = dict(finding)
+            finding_with_attachment["attachment_filename"] = item.get("filename")
+            all_qr_findings.append(finding_with_attachment)
+            extracted_url = finding.get("extracted_url")
+            if extracted_url:
+                decoded_qr_urls.append(str(extracted_url))
+
+        qr_malicious = [f for f in qr_findings if _safe_lower(f.get("verdict")) == "malicious"]
+        qr_suspicious = [f for f in qr_findings if _safe_lower(f.get("verdict")) == "suspicious"]
+        if qr_malicious:
+            final_score = max(final_score, 90)
+            final_reasons.append("qr_payload_marked_malicious")
+        elif qr_suspicious:
+            final_score = max(final_score, 52)
+            final_reasons.append("qr_payload_marked_suspicious")
+
+        final_score = max(0, min(int(final_score), 100))
+        final_verdict = _score_to_verdict(final_score)
+        qr_phishing_risk = bool(qr_malicious or qr_suspicious)
+
+        item["detected_urls"] = detected_urls
+        item["detected_url_details"] = detected_url_details
+        item["detected_url_count"] = len(detected_urls)
+        item["url_analysis_results"] = url_analysis_results
+        item["url_intelligence"] = {
+            "url_count": len(detected_urls),
+            "malicious_url_count": len(malicious_urls),
+            "suspicious_url_count": len(suspicious_urls),
+            "benign_url_count": len(benign_urls),
+        }
+        item["qr_findings"] = qr_findings
+        item["qr_detected"] = bool(qr_findings)
+        item["qr_phishing_risk"] = qr_phishing_risk
+        item["verdict"] = {
+            "label": final_verdict,
+            "score": final_score,
+            "reasons": _unique_str_list(final_reasons),
+        }
+        enriched_items.append(item)
+
+    qr_attachment_items = [x for x in enriched_items if x.get("qr_detected")]
+    qr_phishy_items = [x for x in qr_attachment_items if x.get("qr_phishing_risk")]
+
+    qr_summary = {
+        "qr_attachment_count": len(qr_attachment_items),
+        "qr_phishing_attachment_count": len(qr_phishy_items),
+        "decoded_payloads": _normalize_url_list(decoded_qr_urls),
+        "qr_attachments": [
+            {
+                "filename": x.get("filename"),
+                "content_type": x.get("content_type"),
+                "qr_payloads": _unique_str_list(x.get("qr_payloads") or []),
+                "qr_phishing_risk": bool(x.get("qr_phishing_risk")),
+            }
+            for x in qr_attachment_items
+        ],
+        "phishy_attachments": [
+            {
+                "filename": x.get("filename"),
+                "content_type": x.get("content_type"),
+                "qr_payloads": _unique_str_list(x.get("qr_payloads") or []),
+                "qr_phishing_risk": bool(x.get("qr_phishing_risk")),
+            }
+            for x in qr_phishy_items
+        ],
+        "qr_findings": all_qr_findings,
+        "risk_score": 80 if qr_phishy_items else (20 if qr_attachment_items else 0),
+        "hints": _unique_str_list(
+            [
+                "qr_attachment_detected" if qr_attachment_items else "",
+                "qr_phishing_detected" if qr_phishy_items else "",
+            ]
+        ),
+    }
+
+    return {
+        "attachments": enriched_items,
+        "decoded_qr_payload_urls": _normalize_url_list(decoded_qr_urls),
+        "qr_summary": qr_summary,
+        "quishing_risk": bool(qr_phishy_items),
+        "quishing_hints": _unique_str_list(qr_summary.get("hints") or []),
+    }
+
+
 def generate_recommendations(
     risk_score: int,
     risk_label: str,
@@ -2588,10 +3173,32 @@ def _build_content_signal_block(content_analysis: Dict[str, Any]) -> Dict[str, A
 
 def _build_attachment_block(attachments: List[Dict[str, Any]]) -> Dict[str, Any]:
     qr_summary = _attachment_qr_summary(attachments)
+    qr_findings: List[Dict[str, Any]] = []
+    for att in attachments:
+        for finding in att.get("qr_findings") or []:
+            if not isinstance(finding, dict):
+                continue
+            row = dict(finding)
+            row["attachment_filename"] = att.get("filename")
+            qr_findings.append(row)
+    if qr_findings:
+        qr_summary = dict(qr_summary)
+        qr_summary["qr_findings"] = qr_findings
+
+    suspicious_count = 0
+    malicious_count = 0
+    for att in attachments:
+        label = _safe_lower((att.get("verdict") or {}).get("label"))
+        if label == "malicious":
+            malicious_count += 1
+        elif label == "suspicious":
+            suspicious_count += 1
+
     risky = [
         a
         for a in attachments
-        if a.get("is_double_extension")
+        if _safe_lower((a.get("verdict") or {}).get("label")) in {"suspicious", "malicious"}
+        or a.get("is_double_extension")
         or a.get("is_macro_enabled")
         or a.get("is_archive")
         or a.get("qr_phishing_risk")
@@ -2600,6 +3207,8 @@ def _build_attachment_block(attachments: List[Dict[str, Any]]) -> Dict[str, Any]
     return {
         "count": len(attachments),
         "risky_count": len(risky),
+        "suspicious_count": suspicious_count,
+        "malicious_count": malicious_count,
         "qr_summary": qr_summary,
         "items": attachments,
     }
@@ -2686,9 +3295,16 @@ async def analyze_email(
             if fname and fname in qr_by_name and not att.get("qr_payloads"):
                 att["qr_payloads"] = _unique_str_list(qr_by_name.get(fname, []))
                 att["qr_detected"] = bool(att["qr_payloads"])
+                att["qr_payload_heuristic_hits"] = [
+                    payload
+                    for payload in att["qr_payloads"]
+                    if qr_payload_seems_phishy(payload)
+                ]
                 att["qr_phishing_risk"] = any(
                     qr_payload_seems_phishy(p) for p in att["qr_payloads"]
                 )
+
+    content_analysis["attachments"] = attachments
 
     # Run blocking AI prediction in thread pool
     loop = asyncio.get_running_loop()
@@ -2702,6 +3318,30 @@ async def analyze_email(
     all_links = _collect_candidate_links(headers, body, email_text, content_analysis)
     enriched = await enrich_links_async(all_links, sender_brand=sender_brand)
     link_risks = compute_link_risks(enriched, {})
+
+    attachment_intelligence = _enrich_attachments_with_url_intelligence(
+        attachments=attachments,
+        link_risks=link_risks,
+    )
+    attachments = attachment_intelligence["attachments"]
+    content_analysis["attachments"] = attachments
+    content_analysis["qr_summary"] = attachment_intelligence["qr_summary"]
+    content_analysis["decoded_qr_payloads"] = attachment_intelligence[
+        "decoded_qr_payload_urls"
+    ]
+    content_analysis["qr_attachment_count"] = _coerce_int(
+        attachment_intelligence["qr_summary"].get("qr_attachment_count", 0)
+    )
+    content_analysis["qr_phishing_attachment_count"] = _coerce_int(
+        attachment_intelligence["qr_summary"].get("qr_phishing_attachment_count", 0)
+    )
+    content_analysis["quishing_risk"] = bool(
+        attachment_intelligence.get("quishing_risk", False)
+    )
+    content_analysis["quishing_hints"] = _unique_str_list(
+        attachment_intelligence.get("quishing_hints") or []
+    )
+    decoded_qr_payloads = _unique_str_list(content_analysis.get("decoded_qr_payloads") or [])
 
     scores = compute_composite_score(
         ai_text,
@@ -2729,33 +3369,6 @@ async def analyze_email(
     suspicious_link_urls = _unique_str_list(
         [x.get("url") for x in suspicious_link_entries]
     )
-
-    qr_link_entries: List[Dict[str, Any]] = []
-    seen_urls = set(suspicious_link_urls)
-    for qr_url in decoded_qr_payloads:
-        if not qr_url or qr_url in seen_urls:
-            continue
-        qr_link_entries.append(
-            {
-                "url": qr_url,
-                "domain": get_domain(qr_url),
-                "risk_score": max(LINK_SUSPICIOUS_SCORE_THRESHOLD, 65),
-                "tags": ["qr", "decoded_qr"],
-                "reasons": ["qr_code_payload", "decoded_from_attachment_or_message"],
-                "is_suspicious": True,
-                "verdict": "suspicious",
-                "source": "qr_code",
-            }
-        )
-        seen_urls.add(qr_url)
-
-    qr_urls = {entry["url"] for entry in qr_link_entries}
-    if qr_link_entries:
-        link_risks = link_risks + qr_link_entries
-        suspicious_link_entries = suspicious_link_entries + qr_link_entries
-        suspicious_link_urls = _unique_str_list(
-            [x.get("url") for x in suspicious_link_entries]
-        )
 
     header_spoof = _call_header_spoof(
         headers.get("from"),
