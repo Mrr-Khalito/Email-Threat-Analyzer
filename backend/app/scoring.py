@@ -601,8 +601,11 @@ def compute_technical_score(
 def _auth_from_headers(
     from_header: Optional[str],
     reply_to_header: Optional[str],
+    return_path_header: Optional[str],
+    message_id_header: Optional[str],
     auth_results_header: Optional[str],
     received_headers: Optional[Sequence[str]],
+    arc_auth_results_headers: Optional[Sequence[str]],
 ) -> Dict[str, Any]:
     payload = {"is_spoofed": False, "score": 0, "fail_count": 0, "details": {}}
     if not any([from_header, reply_to_header, auth_results_header, received_headers]):
@@ -614,6 +617,9 @@ def _auth_from_headers(
             reply_to_header,
             auth_results_header,
             list(received_headers or []),
+            return_path_header=return_path_header,
+            message_id_header=message_id_header,
+            arc_auth_results_headers=list(arc_auth_results_headers or []),
         )
     except Exception:
         return payload
@@ -1264,8 +1270,11 @@ def compute_composite_score(
     attachments: Optional[List[Any]] = None,
     from_header: Optional[str] = None,
     reply_to_header: Optional[str] = None,
+    return_path_header: Optional[str] = None,
+    message_id_header: Optional[str] = None,
     auth_results_header: Optional[str] = None,
     received_headers: Optional[List[str]] = None,
+    arc_auth_results_headers: Optional[List[str]] = None,
     ai_prediction: Optional[Dict[str, Any]] = None,
     ai_text: Optional[str] = None,
     live_link_analysis: Optional[List[Dict[str, Any]]] = None,
@@ -1381,8 +1390,11 @@ def compute_composite_score(
     auth = _auth_from_headers(
         from_header,
         reply_to_header,
+        return_path_header,
+        message_id_header,
         auth_results_header,
         received_headers,
+        arc_auth_results_headers,
     )
     if auth["is_spoofed"]:
         technical_base = max(technical_base, min(100, max(60, auth["score"])))

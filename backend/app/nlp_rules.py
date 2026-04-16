@@ -1596,6 +1596,9 @@ def check_header_spoof(
     reply_to_header: Optional[str],
     auth_results_header: Optional[str],
     received_headers: Optional[Sequence[str]] = None,
+    return_path_header: Optional[str] = None,
+    message_id_header: Optional[str] = None,
+    arc_auth_results_headers: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     try:
         return u.check_header_spoof(
@@ -1603,6 +1606,9 @@ def check_header_spoof(
             reply_to_header,
             auth_results_header,
             received_headers=received_headers,
+            return_path_header=return_path_header,
+            message_id_header=message_id_header,
+            arc_auth_results_headers=arc_auth_results_headers,
         )
     except Exception:
         parsed_auth = parse_authentication_results_header(auth_results_header or "")
@@ -1660,6 +1666,7 @@ def check_header_spoof(
                 pass
 
         auth_score = compute_auth_technical_score(parsed_auth)
+        breakdown = auth_score.get("breakdown", {}) if isinstance(auth_score, dict) else {}
         if auth_score.get("fail_count", 0) > 0:
             reasons.append(f"auth_technical_score:{auth_score['score']}")
 
@@ -1669,6 +1676,29 @@ def check_header_spoof(
             "auth": parsed_auth,
             "auth_score": auth_score,
             "received": parsed_received,
+            "return_path_domain": u.get_domain_from_email(return_path_header),
+            "message_id_domain": None,
+            "authentication": {
+                "spf": {"status": breakdown.get("spf"), "domain": None, "aligned": None},
+                "dkim": {"status": breakdown.get("dkim"), "signing_domain": None, "aligned": None},
+                "dmarc": {"status": breakdown.get("dmarc"), "alignment_result": None},
+                "arc": [],
+            },
+            "ip_analysis": {
+                "origin_ip": parsed_received.get("origin_ip"),
+                "ip_classification": parsed_received.get("ip_classification"),
+                "confidence_level": parsed_received.get("origin_confidence"),
+                "relay_chain_summary": parsed_received.get("relay_chain_summary", {}),
+            },
+            "domain_analysis": {},
+            "identity_correlation": {
+                "mismatches_detected": [],
+                "spoofing_indicators": list(flags),
+                "alignment_summary": "fallback",
+                "reasoning": list(reasons),
+                "forwarding_likely": False,
+            },
+            "correlation_score": int(auth_score.get("score", 0) or 0),
             "flags": unique_list(flags),
             "reasons": unique_list(reasons),
             "is_spoofed": bool(flags),

@@ -4,6 +4,7 @@ import asyncio
 import logging
 import multiprocessing as mp
 import os
+import threading
 import time
 import warnings
 from contextlib import asynccontextmanager, suppress
@@ -24,8 +25,72 @@ warnings.filterwarnings(
     "ignore",
     message=r"resource_tracker: There appear to be \d+ leaked semaphore objects to clean up at shutdown",
     category=UserWarning,
-    module=r"multiprocessing\.resource_tracker",
 )
+
+_SEMAPHORE_TRACKER_LOCK = threading.Lock()
+_TRACKED_SEMAPHORES: set[str] = set()
+
+
+def _install_resource_tracker_hooks() -> None:
+    """Track semaphore registrations so we can proactively unregister leftovers."""
+    try:
+        import multiprocessing.resource_tracker as rt
+    except Exception:
+        return
+
+    if getattr(rt, "_mailguard_semaphore_hook_installed", False):
+        return
+
+    original_register = rt.register
+    original_unregister = rt.unregister
+
+    def _register(name: str, rtype: str) -> None:
+        try:
+            if rtype == "semaphore" and name:
+                with _SEMAPHORE_TRACKER_LOCK:
+                    _TRACKED_SEMAPHORES.add(str(name))
+        except Exception:
+            pass
+        original_register(name, rtype)
+
+    def _unregister(name: str, rtype: str) -> None:
+        try:
+            if rtype == "semaphore" and name:
+                with _SEMAPHORE_TRACKER_LOCK:
+                    _TRACKED_SEMAPHORES.discard(str(name))
+        except Exception:
+            pass
+        original_unregister(name, rtype)
+
+    rt.register = _register  # type: ignore[assignment]
+    rt.unregister = _unregister  # type: ignore[assignment]
+    rt._mailguard_semaphore_hook_installed = True
+
+
+def _drain_tracked_semaphores() -> None:
+    """Best-effort unregister for semaphores still tracked at process shutdown."""
+    try:
+        import multiprocessing.resource_tracker as rt
+    except Exception:
+        return
+
+    with _SEMAPHORE_TRACKER_LOCK:
+        names = list(_TRACKED_SEMAPHORES)
+
+    if not names:
+        return
+
+    for name in names:
+        try:
+            rt.unregister(name, "semaphore")
+        except Exception:
+            continue
+
+    with _SEMAPHORE_TRACKER_LOCK:
+        _TRACKED_SEMAPHORES.clear()
+
+
+_install_resource_tracker_hooks()
 
 # ---------------------------------------------------------------------
 # Configuration
@@ -299,6 +364,7 @@ async def lifespan(app: FastAPI):
                 await task
 
         shutdown_distilbert_model()
+        await asyncio.to_thread(_drain_tracked_semaphores)
         await asyncio.to_thread(_cleanup_multiprocessing_children)
 
 

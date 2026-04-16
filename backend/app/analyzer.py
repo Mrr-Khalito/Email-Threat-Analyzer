@@ -2201,8 +2201,10 @@ def extract_email_headers(email_text: Any) -> Dict[str, Any]:
     out: Dict[str, Any] = {
         "from": None,
         "replyTo": None,
+        "returnPath": None,
         "subject": None,
         "auth_results": "",
+        "arc_auth_results": [],
         "received": [],
         "message_id": None,
         "date": None,
@@ -2214,6 +2216,7 @@ def extract_email_headers(email_text: Any) -> Dict[str, Any]:
         msg = _parse_message(email_text)
         out["from"] = msg.get("From")
         out["replyTo"] = msg.get("Reply-To")
+        out["returnPath"] = msg.get("Return-Path")
         out["subject"] = msg.get("Subject")
         out["message_id"] = msg.get("Message-ID")
         out["date"] = msg.get("Date")
@@ -2224,6 +2227,11 @@ def extract_email_headers(email_text: Any) -> Dict[str, Any]:
                 v.strip() for v in auth_values if v and v.strip()
             )
 
+        arc_values = msg.get_all("ARC-Authentication-Results", []) or []
+        out["arc_auth_results"] = [
+            v.strip() for v in arc_values if v and v.strip()
+        ]
+
         received_values = msg.get_all("Received", []) or []
         out["received"] = [v.strip() for v in received_values if v and v.strip()]
         return out
@@ -2233,15 +2241,22 @@ def extract_email_headers(email_text: Any) -> Dict[str, Any]:
     patterns = {
         "from": re.compile(r"^From:\s*(.+)$", re.IGNORECASE | re.MULTILINE),
         "replyTo": re.compile(r"^Reply-To:\s*(.+)$", re.IGNORECASE | re.MULTILINE),
+        "returnPath": re.compile(
+            r"^Return-Path:\s*(.+)$", re.IGNORECASE | re.MULTILINE
+        ),
         "subject": re.compile(r"^Subject:\s*(.+)$", re.IGNORECASE | re.MULTILINE),
         "auth_results": re.compile(
             r"^Authentication-Results:\s*(.+)$", re.IGNORECASE | re.MULTILINE
+        ),
+        "arc_auth_results": re.compile(
+            r"^ARC-Authentication-Results:\s*(.+)$",
+            re.IGNORECASE | re.MULTILINE,
         ),
         "received": re.compile(r"^Received:\s*(.+)$", re.IGNORECASE | re.MULTILINE),
         "message_id": re.compile(r"^Message-ID:\s*(.+)$", re.IGNORECASE | re.MULTILINE),
         "date": re.compile(r"^Date:\s*(.+)$", re.IGNORECASE | re.MULTILINE),
     }
-    for key in ("from", "replyTo", "subject", "message_id", "date"):
+    for key in ("from", "replyTo", "returnPath", "subject", "message_id", "date"):
         matches = patterns[key].findall(str(email_text))
         if matches:
             out[key] = matches[0].strip()
@@ -2251,6 +2266,12 @@ def extract_email_headers(email_text: Any) -> Dict[str, Any]:
         out["auth_results"] = " ; ".join(
             m.strip() for m in auth_matches if m and m.strip()
         )
+
+    out["arc_auth_results"] = [
+        m.strip()
+        for m in patterns["arc_auth_results"].findall(str(email_text))
+        if m and m.strip()
+    ]
 
     out["received"] = [
         r.strip()
@@ -4332,10 +4353,19 @@ def _call_header_spoof(
     reply_to_header: Optional[str],
     auth_results_header: Optional[str],
     received_headers: Optional[List[str]],
+    return_path_header: Optional[str] = None,
+    message_id_header: Optional[str] = None,
+    arc_auth_results_headers: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     try:
         result = check_header_spoof(
-            from_header, reply_to_header, auth_results_header, received_headers
+            from_header,
+            reply_to_header,
+            auth_results_header,
+            received_headers,
+            return_path_header=return_path_header,
+            message_id_header=message_id_header,
+            arc_auth_results_headers=arc_auth_results_headers,
         )
         return result if isinstance(result, dict) else {}
     except Exception:
@@ -4355,6 +4385,7 @@ def _build_message_block(headers: Dict[str, Any]) -> Dict[str, Any]:
         "subject": headers.get("subject"),
         "from": headers.get("from"),
         "reply_to": headers.get("replyTo"),
+        "return_path": headers.get("returnPath"),
         "message_id": headers.get("message_id"),
         "date": _normalize_email_date(headers.get("date")),
     }
@@ -4405,8 +4436,15 @@ def _build_header_spoofing_block(
         "is_spoofed": bool(header_spoof.get("is_spoofed", False)),
         "sender_domain": sender_domain,
         "reply_to_domain": reply_to_domain,
+        "return_path_domain": header_spoof.get("return_path_domain"),
+        "message_id_domain": header_spoof.get("message_id_domain"),
         "flags": _unique_str_list(header_spoof.get("flags", []) or []),
         "reasons": _unique_str_list(header_spoof.get("reasons", []) or []),
+        "correlation_score": _coerce_int(header_spoof.get("correlation_score", 0)),
+        "authentication": header_spoof.get("authentication", {}),
+        "ip_analysis": header_spoof.get("ip_analysis", {}),
+        "domain_analysis": header_spoof.get("domain_analysis", {}),
+        "identity_correlation": header_spoof.get("identity_correlation", {}),
     }
 
 
@@ -4650,8 +4688,11 @@ async def analyze_email(
         attachments=attachments,
         from_header=headers.get("from"),
         reply_to_header=headers.get("replyTo"),
+        return_path_header=headers.get("returnPath"),
+        message_id_header=headers.get("message_id"),
         auth_results_header=headers.get("auth_results"),
         received_headers=headers.get("received"),
+        arc_auth_results_headers=headers.get("arc_auth_results") or [],
         ai_prediction=ai_prediction,
         live_link_analysis=link_risks,
         include_ai_debug=include_ai_debug,
@@ -4729,6 +4770,9 @@ async def analyze_email(
         headers.get("replyTo"),
         headers.get("auth_results") or "",
         headers.get("received") or [],
+        return_path_header=headers.get("returnPath"),
+        message_id_header=headers.get("message_id"),
+        arc_auth_results_headers=headers.get("arc_auth_results") or [],
     )
 
     phrases_raw = scores.get("matched_phrases", [])
