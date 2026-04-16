@@ -181,7 +181,7 @@ function LinkRow({
 }
 
 export default function SuspiciousLinks({ links }: Props) {
-  const [listVisible, setListVisible] = useState(true);
+  const [listVisible, setListVisible] = useState(false);
   const [modalMode, setModalMode] = useState<ModalMode>(null);
   const [selected, setSelected] = useState<LinkItem | null>(null);
   const [copyFeedback, setCopyFeedback] = useState<string | null>(null);
