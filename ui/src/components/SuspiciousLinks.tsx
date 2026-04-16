@@ -314,13 +314,19 @@ export default function SuspiciousLinks({ links }: Props) {
           <div className="feedback-banner">{copyFeedback}</div>
         ) : null}
 
-        {!listVisible ? (
+        {normalizedLinks.length === 0 ? (
+          <EmptyState
+            icon="🔒"
+            title="No suspicious links"
+            description="No link indicators were returned for this analysis."
+          />
+        ) : !listVisible ? (
           <EmptyState
             icon="🔗"
             title="Link list hidden"
             description="Reveal the link list to inspect, copy, or open URLs from the analysis."
           />
-        ) : normalizedLinks.length > 0 ? (
+        ) : (
           <div className="links-list">
             {normalizedLinks.map((item, index) => (
               <LinkRow
@@ -332,12 +338,6 @@ export default function SuspiciousLinks({ links }: Props) {
               />
             ))}
           </div>
-        ) : (
-          <EmptyState
-            icon="🔒"
-            title="No suspicious links"
-            description="No link indicators were returned for this analysis."
-          />
         )}
       </CardBody>
 
