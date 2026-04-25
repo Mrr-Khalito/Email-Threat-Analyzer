@@ -45,8 +45,8 @@ function HistoryCard({
   const tone = toneFromScore(result.verdict.score);
 
   return (
-    <Card className="history-card">
-      <CardHeader>
+    <Card className="history-card h-full w-full flex flex-col">
+      <CardHeader className="shrink-0">
         <div className="history-card-head">
           <div>
             <p className="kicker">Analyzed</p>
@@ -55,7 +55,7 @@ function HistoryCard({
           <Badge tone={tone}>{result.verdict.label}</Badge>
         </div>
       </CardHeader>
-      <CardBody className="history-card-body">
+      <CardBody className="history-card-body flex flex-1 flex-col">
         <div className="history-score-row">
           <div>
             <p className="kicker">Risk score</p>
@@ -71,7 +71,7 @@ function HistoryCard({
           </div>
         </div>
 
-        <div className="history-meta">
+        <div className="history-meta flex-1">
           <div>
             <p className="kicker">Subject</p>
             <p className="history-subject" title={result.message.subject || ""}>
@@ -86,7 +86,7 @@ function HistoryCard({
           </div>
         </div>
 
-        <div className="history-actions">
+        <div className="history-actions mt-auto">
           <Button
             variant="secondary"
             className="btn-fill btn-action"
@@ -155,9 +155,9 @@ const History: React.FC = () => {
           description="Saved results appear here after you run analyses."
         />
       ) : (
-        <div className="history-grid">
+        <div className="history-grid grid-cols-1 items-stretch md:grid-cols-2 lg:grid-cols-3">
           {items.map((result) => (
-            <div key={result.analysis_id} className="history-item">
+            <div key={result.analysis_id} className="history-item flex h-full">
               <HistoryCard
                 result={result}
                 onView={() => handleSelectAnalysis(result)}
