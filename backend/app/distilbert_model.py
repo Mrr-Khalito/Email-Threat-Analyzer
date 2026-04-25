@@ -281,44 +281,66 @@ class DistilBERTModel:
     def _load_model(self) -> None:
         logger.info("Using device: %s", self.device)
 
-        local_errors: List[str] = []
-        for candidate in self.local_model_candidates:
-            if not candidate.exists():
-                continue
-
-            logger.info("Trying local DistilBERT model path: %s", candidate)
-            try:
-                self._load_from_pretrained(str(candidate))
-                self.model_source = "local"
-                self.model_path = str(candidate)
-                logger.info("Loaded local DistilBERT model from: %s", candidate)
-                break
-            except Exception as exc:
-                reason = f"{candidate}: {exc}"
-                local_errors.append(reason)
-                logger.warning(
-                    "Failed to load local DistilBERT model from '%s'; falling back",
-                    candidate,
-                    exc_info=True,
-                )
+        hf_error: Optional[Exception] = None
+        logger.info(
+            "Loading DistilBERT model from Hugging Face repo: %s", self.hf_repo_id
+        )
+        try:
+            self._load_from_pretrained(self.hf_repo_id, token=self.hf_token)
+            self.model_source = "hf"
+            self.model_path = None
+        except Exception as exc:
+            hf_error = exc
+            logger.warning(
+                "Hugging Face DistilBERT load failed; attempting local fallback",
+                exc_info=True,
+            )
 
         if self.model is None or self.tokenizer is None:
-            logger.info(
-                "Loading DistilBERT model from Hugging Face repo: %s", self.hf_repo_id
-            )
-            try:
-                self._load_from_pretrained(self.hf_repo_id, token=self.hf_token)
-                self.model_source = "hf"
-                self.model_path = None
-            except Exception as hf_exc:
-                details = [f"Hugging Face load failed: {hf_exc}"]
-                if local_errors:
-                    details.insert(0, "Local load attempts failed: " + " | ".join(local_errors))
-                if not self.hf_token:
-                    details.append(
-                        "No HF token provided. If repo access is restricted, set DISTILBERT_HF_TOKEN or HF_TOKEN."
+            local_errors: List[str] = []
+            found_local_candidate = False
+
+            for candidate in self.local_model_candidates:
+                if not candidate.exists():
+                    continue
+
+                found_local_candidate = True
+                logger.info("Trying local DistilBERT model path: %s", candidate)
+                try:
+                    self._load_from_pretrained(str(candidate))
+                    self.model_source = "local"
+                    self.model_path = str(candidate)
+                    logger.info("Loaded local DistilBERT model from: %s", candidate)
+                    break
+                except Exception as exc:
+                    reason = f"{candidate}: {exc}"
+                    local_errors.append(reason)
+                    logger.warning(
+                        "Failed to load local DistilBERT model from '%s'",
+                        candidate,
+                        exc_info=True,
                     )
-                raise RuntimeError(" ".join(details)) from hf_exc
+
+            if self.model is None or self.tokenizer is None:
+                details: List[str] = []
+
+                if hf_error is not None:
+                    details.append(f"Hugging Face load failed: {hf_error}")
+                    if not self.hf_token:
+                        details.append(
+                            "No HF token provided. If repo access is restricted, set DISTILBERT_HF_TOKEN or HF_TOKEN."
+                        )
+
+                if local_errors:
+                    details.append(
+                        "Local fallback attempts failed: " + " | ".join(local_errors)
+                    )
+                elif not found_local_candidate:
+                    details.append(
+                        "No local model directory was found for fallback. Set DISTILBERT_MODEL_PATH or DISTILBERT_LOCAL_MODEL_PATH."
+                    )
+
+                raise RuntimeError(" ".join(details) or "DistilBERT model load failed.")
 
         logger.info(
             "DistilBERT ready | source=%s | repo=%s | device=%s | max_length=%s | labels=%s",
