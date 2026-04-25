@@ -6,6 +6,7 @@ import os
 import re
 import threading
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 
 # Keep tokenizer / BLAS threading conservative for small API workers.
@@ -23,6 +24,9 @@ DEFAULT_DEVICE = (
 )
 
 HF_REPO_ID = os.getenv("DISTILBERT_HF_REPO_ID", "Mrr-Khalito/email-threat-distilbert")
+LOCAL_MODEL_PATH = os.getenv("DISTILBERT_MODEL_PATH") or os.getenv(
+    "DISTILBERT_LOCAL_MODEL_PATH"
+)
 
 # Read token from environment only.
 # Set either DISTILBERT_HF_TOKEN or HF_TOKEN in the shell before starting Uvicorn.
@@ -141,11 +145,14 @@ class DistilBertPrediction:
 class DistilBERTModel:
     def __init__(self) -> None:
         self.model_source: str = "hf"
+        self.model_path: Optional[str] = None
         self.hf_repo_id: str = HF_REPO_ID
         self.hf_token: Optional[str] = HF_TOKEN
+        self.local_model_path: Optional[str] = LOCAL_MODEL_PATH
         self.device = self._resolve_device()
         self.threshold = self._resolve_threshold()
         self.max_length_override = self._resolve_max_length_override()
+        self.local_model_candidates = self._resolve_local_model_candidates()
 
         self.tokenizer = None
         self.model = None
@@ -172,9 +179,88 @@ class DistilBERTModel:
             self.available = True
         except Exception as exc:
             self.load_error = str(exc)
-            logger.exception(
-                "Failed to initialize DistilBERT model from Hugging Face: %s", exc
+            logger.exception("Failed to initialize DistilBERT model: %s", exc)
+
+    def _resolve_local_model_candidates(self) -> List[Path]:
+        candidates: List[Path] = []
+
+        backend_root = Path(__file__).resolve().parents[1]
+        default_candidates = [
+            backend_root / "distliBERT" / "model",
+            backend_root / "distilBERT" / "model",
+        ]
+
+        if self.local_model_path:
+            provided = Path(self.local_model_path).expanduser()
+            if provided.is_absolute():
+                candidates.append(provided)
+            else:
+                # Try both caller working-dir relative and backend-root relative forms.
+                candidates.append(Path.cwd() / provided)
+                candidates.append(backend_root / provided)
+
+        candidates.extend(default_candidates)
+
+        unique_candidates: List[Path] = []
+        seen: set[str] = set()
+        for path in candidates:
+            try:
+                normalized = str(path.resolve())
+            except Exception:
+                normalized = str(path)
+            if normalized in seen:
+                continue
+            seen.add(normalized)
+            unique_candidates.append(Path(normalized))
+
+        return unique_candidates
+
+    def _load_from_pretrained(self, pretrained_model_name_or_path: str, *, token: Optional[str] = None) -> None:
+        if AutoTokenizer is None:
+            raise RuntimeError(
+                "AutoTokenizer is unavailable; transformers library failed to import."
             )
+
+        if AutoModelForSequenceClassification is None:
+            raise RuntimeError(
+                "AutoModelForSequenceClassification is unavailable; transformers library failed to import."
+            )
+
+        tokenizer_kwargs: Dict[str, Any] = {
+            "pretrained_model_name_or_path": pretrained_model_name_or_path,
+            "use_fast": True,
+        }
+        model_kwargs: Dict[str, Any] = {
+            "pretrained_model_name_or_path": pretrained_model_name_or_path,
+        }
+
+        if token:
+            tokenizer_kwargs["token"] = token
+            model_kwargs["token"] = token
+
+        self.tokenizer = AutoTokenizer.from_pretrained(**tokenizer_kwargs)
+
+        try:
+            self.model = AutoModelForSequenceClassification.from_pretrained(
+                **model_kwargs,
+                low_cpu_mem_usage=True,
+            )
+        except Exception:
+            logger.warning(
+                "low_cpu_mem_usage load failed for '%s'; retrying standard model load",
+                pretrained_model_name_or_path,
+                exc_info=True,
+            )
+            self.model = AutoModelForSequenceClassification.from_pretrained(
+                **model_kwargs,
+            )
+
+        self.model.to(self.device)
+        self.model.eval()
+
+        self.max_length = self._get_max_length()
+        self.id2label = self._get_id2label()
+        self.phishing_label_id, self.legit_label_id = self._resolve_label_ids()
 
     def _resolve_device(self) -> Any:
         if torch is None:
@@ -193,58 +279,46 @@ class DistilBERTModel:
         return max(32, min(int(value), 4096))
 
     def _load_model(self) -> None:
-        logger.info(
-            "Loading DistilBERT model from Hugging Face repo: %s", self.hf_repo_id
-        )
         logger.info("Using device: %s", self.device)
 
-        if not self.hf_token:
-            raise RuntimeError(
-                "Missing Hugging Face token. Set DISTILBERT_HF_TOKEN or HF_TOKEN before starting the app."
+        local_errors: List[str] = []
+        for candidate in self.local_model_candidates:
+            if not candidate.exists():
+                continue
+
+            logger.info("Trying local DistilBERT model path: %s", candidate)
+            try:
+                self._load_from_pretrained(str(candidate))
+                self.model_source = "local"
+                self.model_path = str(candidate)
+                logger.info("Loaded local DistilBERT model from: %s", candidate)
+                break
+            except Exception as exc:
+                reason = f"{candidate}: {exc}"
+                local_errors.append(reason)
+                logger.warning(
+                    "Failed to load local DistilBERT model from '%s'; falling back",
+                    candidate,
+                    exc_info=True,
+                )
+
+        if self.model is None or self.tokenizer is None:
+            logger.info(
+                "Loading DistilBERT model from Hugging Face repo: %s", self.hf_repo_id
             )
-
-        if AutoTokenizer is None:
-            raise RuntimeError(
-                "AutoTokenizer is unavailable; transformers library failed to import."
-            )
-
-        if AutoModelForSequenceClassification is None:
-            raise RuntimeError(
-                "AutoModelForSequenceClassification is unavailable; transformers library failed to import."
-            )
-
-        tokenizer_kwargs = {
-            "pretrained_model_name_or_path": self.hf_repo_id,
-            "use_fast": True,
-            "token": self.hf_token,
-        }
-        model_kwargs = {
-            "pretrained_model_name_or_path": self.hf_repo_id,
-            "token": self.hf_token,
-        }
-
-        self.tokenizer = AutoTokenizer.from_pretrained(**tokenizer_kwargs)
-
-        try:
-            self.model = AutoModelForSequenceClassification.from_pretrained(
-                **model_kwargs,
-                low_cpu_mem_usage=True,
-            )
-        except Exception:
-            logger.warning(
-                "low_cpu_mem_usage HF load failed; retrying standard model load",
-                exc_info=True,
-            )
-            self.model = AutoModelForSequenceClassification.from_pretrained(
-                **model_kwargs,
-            )
-
-        self.model.to(self.device)
-        self.model.eval()
-
-        self.max_length = self._get_max_length()
-        self.id2label = self._get_id2label()
-        self.phishing_label_id, self.legit_label_id = self._resolve_label_ids()
+            try:
+                self._load_from_pretrained(self.hf_repo_id, token=self.hf_token)
+                self.model_source = "hf"
+                self.model_path = None
+            except Exception as hf_exc:
+                details = [f"Hugging Face load failed: {hf_exc}"]
+                if local_errors:
+                    details.insert(0, "Local load attempts failed: " + " | ".join(local_errors))
+                if not self.hf_token:
+                    details.append(
+                        "No HF token provided. If repo access is restricted, set DISTILBERT_HF_TOKEN or HF_TOKEN."
+                    )
+                raise RuntimeError(" ".join(details)) from hf_exc
 
         logger.info(
             "DistilBERT ready | source=%s | repo=%s | device=%s | max_length=%s | labels=%s",
@@ -504,6 +578,7 @@ class DistilBERTModel:
         return {
             "available": bool(self.available),
             "model_source": self.model_source,
+            "model_path": self.model_path,
             "hf_repo_id": self.hf_repo_id,
             "device": str(self.device),
             "threshold": self.threshold,
@@ -656,8 +731,9 @@ def initialize_distilbert_model(
         if verbose:
             if model.available:
                 logger.info(
-                    "DistilBERT initialization complete via Hugging Face repo %s",
-                    model.hf_repo_id,
+                    "DistilBERT initialization complete via %s (%s)",
+                    "local model" if model.model_source == "local" else "Hugging Face repo",
+                    model.model_path or model.hf_repo_id,
                 )
             else:
                 logger.warning(
