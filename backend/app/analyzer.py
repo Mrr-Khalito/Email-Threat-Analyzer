@@ -640,7 +640,11 @@ def _dedupe_recommendations(messages: Iterable[Any]) -> List[str]:
 
 
 def _compress_link_signals(
-    tags: Iterable[Any], reasons: Iterable[Any], *, max_tags: int = 2, max_reasons: int = 2
+    tags: Iterable[Any],
+    reasons: Iterable[Any],
+    *,
+    max_tags: int = 2,
+    max_reasons: int = 2,
 ) -> Tuple[List[str], List[str]]:
     normalized_tags = _unique_str_list(
         _canonical_signal_token(tag, CANONICAL_TAG_MAP) for tag in (tags or [])
@@ -2522,9 +2526,7 @@ def extract_email_headers(email_text: Any) -> Dict[str, Any]:
             )
 
         arc_values = msg.get_all("ARC-Authentication-Results", []) or []
-        out["arc_auth_results"] = [
-            v.strip() for v in arc_values if v and v.strip()
-        ]
+        out["arc_auth_results"] = [v.strip() for v in arc_values if v and v.strip()]
 
         received_values = msg.get_all("Received", []) or []
         out["received"] = [v.strip() for v in received_values if v and v.strip()]
@@ -4274,7 +4276,8 @@ def _enrich_attachments_with_url_intelligence(
 
 def _classify_link_entry(link_obj: Dict[str, Any]) -> Dict[str, Any]:
     entry = link_obj if isinstance(link_obj, dict) else {}
-    analysis = entry.get("analysis") if isinstance(entry.get("analysis"), dict) else {}
+    analysis_raw = entry.get("analysis")
+    analysis = analysis_raw if isinstance(analysis_raw, dict) else {}
     final_verdict = _safe_lower(entry.get("verdict") or "unknown")
     live_verdict = _safe_lower(analysis.get("verdict") or "unknown")
     analysis_status = _safe_lower(
@@ -4295,10 +4298,12 @@ def _classify_link_entry(link_obj: Dict[str, Any]) -> Dict[str, Any]:
 
 def _normalize_link_entry_for_output(link_obj: Dict[str, Any]) -> Dict[str, Any]:
     row = dict(link_obj or {})
-    analysis = row.get("analysis") if isinstance(row.get("analysis"), dict) else {}
-    analysis_status = _safe_lower(
-        row.get("analysis_status") or analysis.get("analysis_status")
-    )
+    raw_analysis = row.get("analysis")
+    analysis: Dict[str, Any] = raw_analysis if isinstance(raw_analysis, dict) else {}
+    analysis_status_value = row.get("analysis_status")
+    if analysis_status_value is None:
+        analysis_status_value = analysis.get("analysis_status")
+    analysis_status = _safe_lower(analysis_status_value)
 
     raw_tags = row.get("tags") or []
     raw_reasons = row.get("reasons") or []
@@ -4328,7 +4333,9 @@ def _normalize_link_entry_for_output(link_obj: Dict[str, Any]) -> Dict[str, Any]
     return row
 
 
-def _dedupe_link_entries(link_entries: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _dedupe_link_entries(
+    link_entries: Iterable[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
     lookup: Dict[str, Dict[str, Any]] = {}
     for raw_entry in link_entries or []:
         if not isinstance(raw_entry, dict):
@@ -4375,7 +4382,9 @@ def _dedupe_link_entries(link_entries: Iterable[Dict[str, Any]]) -> List[Dict[st
     return ordered
 
 
-def _normalize_header_spoofing_output(header_spoofing: Dict[str, Any]) -> Dict[str, Any]:
+def _normalize_header_spoofing_output(
+    header_spoofing: Dict[str, Any],
+) -> Dict[str, Any]:
     block = dict(header_spoofing or {})
     sender_domain = _safe_lower(block.get("sender_domain"))
     reply_to_domain = _safe_lower(block.get("reply_to_domain"))
@@ -4393,7 +4402,12 @@ def _normalize_header_spoofing_output(header_spoofing: Dict[str, Any]) -> Dict[s
 
     block["flags"] = flags
     block["reasons"] = reasons
-    if not flags and sender_domain and reply_to_domain and sender_domain == reply_to_domain:
+    if (
+        not flags
+        and sender_domain
+        and reply_to_domain
+        and sender_domain == reply_to_domain
+    ):
         block["is_spoofed"] = False
     else:
         block["is_spoofed"] = bool(block.get("is_spoofed", False))
@@ -4406,7 +4420,9 @@ def _normalize_recommendations_with_evidence(
     header_spoofing: Dict[str, Any],
     max_recommendations: int,
 ) -> List[str]:
-    sanitized = [_sanitize_recommendation_message(item) for item in (recommendations or [])]
+    sanitized = [
+        _sanitize_recommendation_message(item) for item in (recommendations or [])
+    ]
     deduped = _dedupe_recommendations(sanitized)
     classified = [_classify_link_entry(entry) for entry in link_entries or []]
     has_live_malicious = any(item.get("live_malicious") for item in classified)
@@ -4436,7 +4452,10 @@ def _normalize_report_output(
         return {}
 
     item = dict(report)
-    verdict_block = item.get("verdict") if isinstance(item.get("verdict"), dict) else {}
+    verdict_block_raw = item.get("verdict")
+    verdict_block: Dict[str, Any] = (
+        verdict_block_raw if isinstance(verdict_block_raw, dict) else {}
+    )
     verdict_score = _coerce_int(verdict_block.get("score", 0), 0)
     verdict_label = _label_from_score(verdict_score)
     item["verdict"] = {
@@ -4445,20 +4464,30 @@ def _normalize_report_output(
         "summary": f"Email risk assessed as {verdict_label}",
     }
 
-    scores_block = item.get("scores") if isinstance(item.get("scores"), dict) else {}
+    scores_block_raw = item.get("scores")
+    scores_block = dict(scores_block_raw) if isinstance(scores_block_raw, dict) else {}
     scores_block["overall"] = verdict_score
-    components = scores_block.get("components") if isinstance(scores_block.get("components"), dict) else {}
+
+    components_raw = scores_block.get("components")
+    components = dict(components_raw) if isinstance(components_raw, dict) else {}
     scores_block["components"] = {
         "technical": max(0, min(_coerce_int(components.get("technical", 0), 0), 100)),
         "linguistic": max(0, min(_coerce_int(components.get("linguistic", 0), 0), 100)),
-        "social_engineering": max(0, min(_coerce_int(components.get("social_engineering", 0), 0), 100)),
+        "social_engineering": max(
+            0, min(_coerce_int(components.get("social_engineering", 0), 0), 100)
+        ),
         "domain": max(0, min(_coerce_int(components.get("domain", 0), 0), 100)),
         "ai": max(0, min(_coerce_int(components.get("ai", 0), 0), 100)),
     }
     item["scores"] = scores_block
 
-    signals = item.get("signals") if isinstance(item.get("signals"), dict) else {}
-    link_signal_block = signals.get("links") if isinstance(signals.get("links"), dict) else {}
+    raw_signals = item.get("signals")
+    signals: Dict[str, Any] = raw_signals if isinstance(raw_signals, dict) else {}
+
+    raw_link_signal_block = signals.get("links")
+    link_signal_block: Dict[str, Any] = (
+        raw_link_signal_block if isinstance(raw_link_signal_block, dict) else {}
+    )
 
     link_candidates: List[Dict[str, Any]] = []
     for key in ("all_evaluated_links", "suspicious_links"):
@@ -4505,9 +4534,11 @@ def _normalize_report_output(
     signals["matched_phrases"] = phrases
     signals["suspicious_words"] = list(phrases)
 
-    header_spoofing = _normalize_header_spoofing_output(
-        signals.get("header_spoofing") if isinstance(signals.get("header_spoofing"), dict) else {}
+    raw_header_spoofing = signals.get("header_spoofing")
+    header_spoofing_input: Dict[str, Any] = (
+        raw_header_spoofing if isinstance(raw_header_spoofing, dict) else {}
     )
+    header_spoofing = _normalize_header_spoofing_output(header_spoofing_input)
     signals["header_spoofing"] = header_spoofing
     item["signals"] = signals
 
@@ -4546,7 +4577,9 @@ def _validate_report_schema(report: Dict[str, Any]) -> None:
     verdict_score = _coerce_int(verdict.get("score", 0), 0)
     expected_label = _label_from_score(verdict_score)
     if _safe_str(verdict.get("label")) != expected_label:
-        raise ValueError("report.verdict.label is not aligned with report.verdict.score.")
+        raise ValueError(
+            "report.verdict.label is not aligned with report.verdict.score."
+        )
 
     if not isinstance(report.get("recommendations"), list):
         raise ValueError("report.recommendations must be a list.")
@@ -4574,10 +4607,13 @@ def _validate_report_schema(report: Dict[str, Any]) -> None:
     live_malicious_present = any(
         _classify_link_entry(link).get("live_malicious") for link in suspicious_links
     )
-    if any(
-        "live url analysis marked a destination as malicious" in _safe_lower(rec)
-        for rec in report.get("recommendations") or []
-    ) and not live_malicious_present:
+    if (
+        any(
+            "live url analysis marked a destination as malicious" in _safe_lower(rec)
+            for rec in report.get("recommendations") or []
+        )
+        and not live_malicious_present
+    ):
         raise ValueError(
             "Recommendations claim live malicious URL evidence that is not present."
         )
@@ -4843,7 +4879,12 @@ def generate_recommendations(
             seen_issue_classes.add("blacklisted")
         if is_homograph:
             seen_issue_classes.add("homograph")
-        if is_impersonation or is_brand_impostor or is_brand_mismatch or is_brand_impersonation:
+        if (
+            is_impersonation
+            or is_brand_impostor
+            or is_brand_mismatch
+            or is_brand_impersonation
+        ):
             seen_issue_classes.add("brand")
 
     if blacklisted_count > 0:
