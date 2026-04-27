@@ -993,36 +993,65 @@ def _extract_attachment_text_preview(
         return None, None
 
     raw = bytes(payload)
+    ctype = _safe_lower(content_type)
+    ext = _safe_lower(file_ext)
 
+    # Text attachments
     if _looks_like_text_attachment(content_type, file_ext):
         if len(raw) > MAX_ATTACHMENT_TEXT_PREVIEW_BYTES:
             return None, None
+
         decoded: Optional[str] = None
         for encoding in ("utf-8", "utf-8-sig", "latin-1"):
             try:
                 decoded = raw.decode(encoding)
                 break
-            except Exception:
+            except UnicodeDecodeError:
                 continue
+
         if not decoded:
             return None, None
 
-        ctype = _safe_lower(content_type)
+        # Reduce the chance of garbage previews from binary disguised as text
+        if decoded.count("\x00") > 0:
+            return None, None
+
         preview_text = _strip_html_tags(decoded) if "html" in ctype else decoded
         preview_text = _WS_RE.sub(" ", preview_text).strip()
+
         if not preview_text:
             return None, None
+
         return preview_text[:MAX_ATTACHMENT_TEXT_PREVIEW_CHARS], "text_attachment"
 
+    # DOCX attachments
     if _looks_like_docx_attachment(content_type, file_ext):
+        # DOCX files are ZIP containers; reject clearly invalid payloads early.
+        if not raw.startswith(b"PK"):
+            return None, None
+
         docx_preview_text = _extract_docx_text_preview(raw)
         if docx_preview_text:
-            return docx_preview_text, "docx_xml"
+            preview_text = _WS_RE.sub(" ", docx_preview_text).strip()
+            if preview_text:
+                return preview_text[:MAX_ATTACHMENT_TEXT_PREVIEW_CHARS], "docx_xml"
 
+    # PDF attachments
     if _looks_like_pdf_attachment(content_type, file_ext):
+        # Hard reject broken/non-PDF payloads before calling PdfReader.
+        # This prevents noisy startxref / EOF warnings on truncated or bad inputs.
+        if not raw.startswith(b"%PDF-"):
+            return None, None
+
+        tail = raw[-4096:] if len(raw) > 4096 else raw
+        if b"%%EOF" not in tail:
+            return None, None
+
         pdf_preview_text = _extract_pdf_text_preview(raw)
         if pdf_preview_text:
-            return pdf_preview_text, "pdf_text"
+            preview_text = _WS_RE.sub(" ", pdf_preview_text).strip()
+            if preview_text:
+                return preview_text[:MAX_ATTACHMENT_TEXT_PREVIEW_CHARS], "pdf_text"
 
     return None, None
 
