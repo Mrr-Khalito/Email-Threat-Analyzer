@@ -994,7 +994,6 @@ def _extract_attachment_text_preview(
 
     raw = bytes(payload)
     ctype = _safe_lower(content_type)
-    ext = _safe_lower(file_ext)
 
     # Text attachments
     if _looks_like_text_attachment(content_type, file_ext):
