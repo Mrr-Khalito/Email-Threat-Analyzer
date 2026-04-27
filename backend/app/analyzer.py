@@ -4619,6 +4619,150 @@ def _validate_report_schema(report: Dict[str, Any]) -> None:
         )
 
 
+# ============================================================================
+# RECOMMENDATION ENGINE: Structured, Deduplicated, Production-Ready
+# ============================================================================
+
+
+def _normalize_text(text: str) -> str:
+    """Normalize text for deduplication: lowercase, remove extra spaces and punctuation."""
+    normalized = _safe_lower(text)
+    # Remove common punctuation but keep structure
+    normalized = re.sub(r"[!?.,;:—–-]+", "", normalized)
+    # Collapse whitespace
+    normalized = _WS_RE.sub(" ", normalized).strip()
+    return normalized
+
+
+def _is_duplicate(rec1: Dict[str, Any], rec2: Dict[str, Any]) -> bool:
+    """
+    Check if two recommendations are semantically equivalent.
+
+    Returns True if they describe the same problem/action combination,
+    based on normalized message content.
+    """
+    msg1 = _normalize_text(rec1.get("message", ""))
+    msg2 = _normalize_text(rec2.get("message", ""))
+
+    if not msg1 or not msg2:
+        return False
+
+    # Exact match after normalization
+    if msg1 == msg2:
+        return True
+
+    # Check if one is contained in the other (substring match)
+    if msg1 in msg2 or msg2 in msg1:
+        return True
+
+    # Check semantic similarity using SequenceMatcher
+    similarity = SequenceMatcher(None, msg1, msg2).ratio()
+    return similarity >= 0.85
+
+
+def _merge_recommendations(recs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Merge duplicate recommendations while preserving highest severity.
+
+    Deduplication rules:
+    - Group by category
+    - Within category, remove duplicates keeping highest severity
+    - Preserve first occurrence if severity is equal
+    """
+    if not recs:
+        return []
+
+    # First pass: group by category
+    category_map: Dict[str, List[Dict[str, Any]]] = {}
+    for rec in recs:
+        category = rec.get("category", "unknown")
+        if category not in category_map:
+            category_map[category] = []
+        category_map[category].append(rec)
+
+    merged: List[Dict[str, Any]] = []
+
+    # Second pass: deduplicate within each category
+    for category, group in category_map.items():
+        if not group:
+            continue
+
+        # Start with first recommendation in category
+        kept = [group[0]]
+
+        # Check remaining recommendations against kept ones
+        for candidate in group[1:]:
+            is_dup = False
+
+            # Check against kept recommendations in this category
+            for existing in kept:
+                if _is_duplicate(candidate, existing):
+                    # If candidate has higher severity, replace existing
+                    sev_order = {"critical": 0, "warning": 1, "info": 2}
+                    cand_sev = sev_order.get(candidate.get("severity", "info"), 2)
+                    exist_sev = sev_order.get(existing.get("severity", "info"), 2)
+
+                    if cand_sev < exist_sev:
+                        kept.remove(existing)
+                        kept.append(candidate)
+
+                    is_dup = True
+                    break
+
+            if not is_dup:
+                kept.append(candidate)
+
+        merged.extend(kept)
+
+    return merged
+
+
+def _build_recommendation(
+    category: str,
+    severity: str,
+    threat: str,
+    action: str,
+) -> Dict[str, Any]:
+    """
+    Build a structured recommendation object.
+
+    Args:
+        category: Unique category (malicious_link, attachment_risk, spoofing, etc.)
+        severity: One of "critical", "warning", "info"
+        threat: What is wrong (threat description)
+        action: What the user should do (action instruction)
+
+    Returns:
+        Structured recommendation dict
+    """
+    return {
+        "category": category,
+        "severity": _safe_lower(severity),
+        "message": threat,
+        "action": action,
+    }
+
+
+def _format_recommendation_legacy(rec: Dict[str, Any]) -> str:
+    """
+    Convert structured recommendation to legacy emoji-prefixed string format.
+
+    Maintains backward compatibility with existing output.
+    """
+    severity = _safe_lower(rec.get("severity", "info"))
+    message = _safe_str(rec.get("message", ""))
+
+    if not message:
+        return ""
+
+    if severity == "critical":
+        return f"🚨 Critical: {message}"
+    elif severity == "warning":
+        return f"⚠ Warning: {message}"
+    else:
+        return f"ℹ Info: {message}"
+
+
 def generate_recommendations(
     risk_score: int,
     risk_label: str,
@@ -4632,71 +4776,52 @@ def generate_recommendations(
     attachments: Optional[List[Dict[str, Any]]] = None,
     max_recommendations: int = MAX_RECOMMENDATIONS_DEFAULT,
 ) -> List[str]:
+    """
+    Generate structured, deduplicated recommendations based on email analysis signals.
 
+    Refactored to produce clean, non-redundant, structured recommendations with:
+    - Severity-based categorization (critical, warning, info)
+    - Category-based deduplication (one per category)
+    - Clear separation of threat description vs. user action
+    - Deterministic sorting (severity → info order)
+
+    Returns legacy format (emoji-prefixed strings) for backward compatibility.
+    """
     domain_check = domain_check or {}
     header_spoof = header_spoof or {}
     content_analysis = content_analysis or {}
     attachments = attachments or []
 
-    recs: Dict[str, Tuple[int, str, int]] = {}
-    insert_order = 0
+    # === INTERNAL STRUCTURED RECOMMENDATION AGGREGATION ===
+    # Build recommendations as structured dicts, then deduplicate
+    recs_structured: List[Dict[str, Any]] = []
 
-    def fmt(level: str, message: str) -> str:
-        level = _safe_lower(level)
-        if level == "critical":
-            return f"🚨 Critical: {message}"
-        if level == "warning":
-            return f"⚠ Warning: {message}"
-        return f"ℹ Info: {message}"
-
-    def add(level: str, message: str, key: Optional[str] = None) -> None:
-        nonlocal insert_order
-
-        message = _safe_str(message).strip()
-        if not message:
-            return
-
-        k = _safe_lower(key or message)
-        sev_rank = (
-            0
-            if _safe_lower(level) == "critical"
-            else 1 if _safe_lower(level) == "warning" else 2
-        )
-
-        existing = recs.get(k)
-        if existing is None:
-            recs[k] = (sev_rank, fmt(level, message), insert_order)
-            insert_order += 1
-            return
-
-        if sev_rank < existing[0]:
-            recs[k] = (sev_rank, fmt(level, message), existing[2])
+    def add_rec(
+        category: str,
+        severity: str,
+        threat: str,
+        action: str,
+    ) -> None:
+        """Add a structured recommendation to aggregation list."""
+        if threat and action:
+            recs_structured.append(
+                _build_recommendation(category, severity, threat, action)
+            )
 
     def header_value(*keys: str) -> str:
-
+        """Extract header value by multiple key options."""
         for key in keys:
             value = headers.get(key)
             if value:
                 return _safe_str(value)
-
         lower_map = {_safe_lower(k): v for k, v in headers.items() if k is not None}
         for key in keys:
             value = lower_map.get(_safe_lower(key))
             if value:
                 return _safe_str(value)
-
         return ""
 
-    def plural(n: int, singular: str, plural_form: Optional[str] = None) -> str:
-        return singular if n == 1 else (plural_form or singular + "s")
-
-    qr_hits = [
-        a for a in attachments if a.get("qr_detected") or a.get("qr_phishing_risk")
-    ]
-    qr_payloads = _unique_str_list(
-        p for a in attachments for p in (a.get("qr_payloads") or [])
-    )
-    phishy_qr_hits = [a for a in attachments if a.get("qr_phishing_risk")]
+    # === PHASE 1: LINK ANALYSIS ===
     classified_links = [
         _classify_link_entry(link)
         for link in (enriched_links or [])
@@ -4716,73 +4841,89 @@ def generate_recommendations(
     ]
 
     if live_malicious_links:
-        add(
-            "critical",
-            "Live URL analysis marked at least one destination as malicious. Treat the message as unsafe.",
-            key="live_malicious_link",
+        add_rec(
+            category="malicious_link",
+            severity="critical",
+            threat="Live URL analysis confirmed at least one malicious destination.",
+            action="Do not click links or download attachments. Report to security immediately.",
         )
     elif live_suspicious_links:
-        add(
-            "warning",
-            "Live URL analysis found suspicious destination behavior. Verify links through trusted bookmarks or direct navigation.",
-            key="live_suspicious_link",
+        add_rec(
+            category="suspicious_link",
+            severity="warning",
+            threat="Live URL analysis detected suspicious destination behavior.",
+            action="Verify links through trusted bookmarks or direct navigation before clicking.",
         )
     elif high_risk_incomplete_links:
-        add(
-            "warning",
-            "Static URL indicators are high-risk, but live URL analysis was incomplete. Treat links as untrusted until verified through known-good destinations.",
-            key="high_risk_incomplete_live_analysis",
+        add_rec(
+            category="incomplete_link_analysis",
+            severity="warning",
+            threat="URL indicators are high-risk, but live analysis was incomplete.",
+            action="Treat links as untrusted until verified through known-good destinations.",
         )
 
+    # === PHASE 2: QR CODE ANALYSIS ===
+    qr_hits = [
+        a for a in attachments if a.get("qr_detected") or a.get("qr_phishing_risk")
+    ]
+    qr_payloads = _unique_str_list(
+        p for a in attachments for p in (a.get("qr_payloads") or [])
+    )
+    phishy_qr_hits = [a for a in attachments if a.get("qr_phishing_risk")]
+
+    if phishy_qr_hits:
+        add_rec(
+            category="phishing_qr",
+            severity="critical",
+            threat="A decoded QR payload shows phishing characteristics.",
+            action="Delete the message. Do not scan or follow any QR codes.",
+        )
+    elif qr_hits and content_analysis.get("decoded_qr_payloads"):
+        add_rec(
+            category="decoded_qr",
+            severity="warning",
+            threat="A decoded QR code points to an external destination.",
+            action="Verify the destination through a trusted channel before using.",
+        )
+    elif qr_payloads:
+        add_rec(
+            category="qr_present",
+            severity="info",
+            threat="A QR code was detected and decoded.",
+            action="Review the destination carefully before acting on it.",
+        )
+
+    # === PHASE 3: ATTACHMENT ANALYSIS ===
     risky_attachments = []
     for attachment in attachments:
         file_ext = _safe_lower(attachment.get("file_ext"))
         if attachment.get("is_double_extension") or attachment.get("is_macro_enabled"):
             risky_attachments.append(attachment)
-            continue
-        if file_ext in HIGH_RISK_EXTENSIONS:
+        elif file_ext in HIGH_RISK_EXTENSIONS:
             risky_attachments.append(attachment)
-            continue
-        if attachment.get("is_archive"):
+        elif attachment.get("is_archive"):
             risky_attachments.append(attachment)
-            continue
-        if attachment.get("size_anomaly") and file_ext not in BENIGN_IMAGE_EXTS:
+        elif attachment.get("size_anomaly") and file_ext not in BENIGN_IMAGE_EXTS:
             risky_attachments.append(attachment)
-
-    if phishy_qr_hits:
-        add(
-            "critical",
-            "A decoded QR payload looks phishing-like. Treat the message as malicious.",
-            key="qr_phishy",
-        )
-    elif qr_hits and content_analysis.get("decoded_qr_payloads"):
-        add(
-            "warning",
-            "A QR code was decoded and points outside the message. Verify the destination through a trusted channel.",
-            key="qr_decoded",
-        )
-    elif qr_payloads:
-        add(
-            "info",
-            "A QR code was decoded successfully. Review the destination carefully before acting.",
-            key="qr_seen",
-        )
 
     if risky_attachments:
-        add(
-            "warning",
-            "Potentially risky attachments were detected. Open them only in a sandbox or after independent verification.",
-            key="attachment_warning",
+        add_rec(
+            category="attachment_risk",
+            severity="warning",
+            threat=f"Potentially risky attachments detected ({len(risky_attachments)} item{'' if len(risky_attachments) == 1 else 's'}).",
+            action="Open only in a sandbox or after independent verification.",
         )
 
+    # === PHASE 4: SPOOFING & AUTHENTICATION ===
     sender = header_value("from", "From")
     reply_to = header_value("replyTo", "reply-to", "Reply-To")
 
     if sender and reply_to and sender != reply_to:
-        add(
-            "warning",
-            "The sender address differs from Reply-To. Verify the sender through a trusted channel.",
-            key="reply_to_mismatch",
+        add_rec(
+            category="reply_to_mismatch",
+            severity="warning",
+            threat="Sender address differs from Reply-To address.",
+            action="Verify the sender through a trusted channel before responding.",
         )
 
     try:
@@ -4791,45 +4932,49 @@ def generate_recommendations(
             auth_score.get("fail_count", 0) if isinstance(auth_score, dict) else 0
         )
         if fail_count >= 2:
-            add(
-                "critical",
-                "Authentication failures were detected in the message headers. Treat this email as high risk.",
-                key="auth_failures",
+            add_rec(
+                category="auth_failures",
+                severity="critical",
+                threat="Multiple authentication failures detected in headers.",
+                action="Treat with extreme caution. Verify sender independently.",
             )
 
         flags = header_spoof.get("flags", []) or []
         if "homograph_sender_domain" in flags:
-            add(
-                "warning",
-                "The sender domain uses lookalike characters. Verify the sender independently.",
-                key="homograph_sender_domain",
+            add_rec(
+                category="homograph_domain",
+                severity="warning",
+                threat="Sender domain uses lookalike (confusable) characters.",
+                action="Verify the sender independently using known contact information.",
             )
         if "from_replyto_mismatch" in flags and not (
             sender and reply_to and sender != reply_to
         ):
-            add(
-                "warning",
-                "The From and Reply-To fields do not align. Treat the message cautiously.",
-                key="from_replyto_domain_mismatch",
+            add_rec(
+                category="spoofing_flags",
+                severity="warning",
+                threat="From and Reply-To headers show spoofing indicators.",
+                action="Treat the message with caution.",
             )
     except Exception:
         pass
 
+    # === PHASE 5: DOMAIN MISMATCHES ===
     mismatches = domain_check.get("mismatches", []) or []
     mismatch_count = len(mismatches)
 
     if mismatch_count:
-        add(
-            "warning",
-            "One or more link destinations do not match the sender’s domain. This may indicate impersonation.",
-            key="domain_mismatch",
+        add_rec(
+            category="domain_mismatch",
+            severity="warning",
+            threat="Link destinations do not match the sender's claimed domain.",
+            action="This may indicate impersonation or credential phishing.",
         )
 
+    # === PHASE 6: LINK PATTERN ANALYSIS ===
     link_total = 0
     blacklisted_count = 0
     brand_impersonation_count = 0
-    pattern_count = 0
-
     seen_issue_classes: Set[str] = set()
 
     for link_obj in (enriched_links or [])[:MAX_SUGGESTION_INPUT_LINKS]:
@@ -4888,17 +5033,19 @@ def generate_recommendations(
             seen_issue_classes.add("brand")
 
     if blacklisted_count > 0:
-        add(
-            "critical",
-            "At least one link destination is known to be malicious. Do not interact with the message.",
-            key="blacklisted_links",
+        add_rec(
+            category="blacklisted_links",
+            severity="critical",
+            threat="At least one link is known to be malicious.",
+            action="Do not interact with the message in any way.",
         )
 
     if brand_impersonation_count > 0 and blacklisted_count == 0:
-        add(
-            "warning",
-            "Several link destinations appear to imitate a trusted brand. Verify the sender through a known channel before acting.",
-            key="brand_impersonation_links",
+        add_rec(
+            category="brand_impersonation",
+            severity="warning",
+            threat="Link destinations appear to imitate a trusted brand.",
+            action="Verify the sender through a known channel before acting.",
         )
 
     if {"ip", "http", "short", "tld"} & seen_issue_classes:
@@ -4910,28 +5057,33 @@ def generate_recommendations(
         if "short" in seen_issue_classes:
             parts.append("shortened links")
         if "tld" in seen_issue_classes:
-            parts.append("suspicious top-level domains")
+            parts.append("suspicious TLDs")
 
-        add(
-            "warning",
-            f"Some links use risky delivery patterns such as {', '.join(parts)}. Check the destination before opening them.",
-            key="link_patterns",
+        add_rec(
+            category="link_patterns",
+            severity="warning",
+            threat=f"Links use risky delivery patterns: {', '.join(parts)}.",
+            action="Check the actual destination before opening.",
         )
 
+    # === PHASE 7: CONTENT ANALYSIS ===
     if content_analysis.get("hidden_html_detected"):
-        add(
-            "warning",
-            "Hidden HTML contains suspicious content. Review the message carefully.",
-            key="hidden_html",
+        add_rec(
+            category="hidden_html",
+            severity="warning",
+            threat="Hidden or obfuscated HTML content detected.",
+            action="Review the message carefully for hidden phishing content.",
         )
 
     if content_analysis.get("quishing_risk") and not phishy_qr_hits:
-        add(
-            "warning",
-            "QR-phishing indicators were detected. Verify any QR-derived destination before using it.",
-            key="quishing_risk",
+        add_rec(
+            category="quishing",
+            severity="warning",
+            threat="QR-phishing indicators detected.",
+            action="Verify any QR-derived destination through a trusted channel.",
         )
 
+    # === PHASE 8: CREDENTIAL TERMS ===
     high_risk_keywords = {"password", "login", "verify", "credentials", "bank"}
     matched_tokens: Set[str] = set()
     for phrase in suspicious_words or []:
@@ -4939,12 +5091,14 @@ def generate_recommendations(
             matched_tokens.add(token)
 
     if matched_tokens & high_risk_keywords:
-        add(
-            "warning",
-            "Credential-related language was detected. Confirm the request through a trusted channel before entering sensitive information.",
-            key="credential_terms",
+        add_rec(
+            category="credential_terms",
+            severity="warning",
+            threat="Credential-related language detected (login, verify, password, etc.).",
+            action="Confirm requests through a known channel before sharing sensitive info.",
         )
 
+    # === PHASE 9: RISK LABEL BASED ACTIONS ===
     risk_label_norm = _safe_lower(risk_label)
 
     serious_signals_present = any(
@@ -4964,45 +5118,69 @@ def generate_recommendations(
     )
 
     if risk_label_norm in {"critical", "high"}:
-        add(
-            "critical",
-            "Do not click links or open attachments. Report the message to security immediately.",
-            key="high_risk_action",
+        add_rec(
+            category="high_risk_action",
+            severity="critical",
+            threat="Email risk is rated as High or Critical.",
+            action="Do not click links or open attachments. Report to security immediately.",
         )
-        add(
-            "info",
-            "Isolate the message or delete it according to your organization’s policy.",
-            key="quarantine",
+        add_rec(
+            category="quarantine",
+            severity="info",
+            threat="Persistent storage of this message may pose a risk.",
+            action="Isolate or delete according to your organization's policy.",
         )
     elif risk_label_norm == "medium":
-        add(
-            "warning",
-            "Exercise caution. Verify the sender through a trusted channel before responding.",
-            key="verify_sender",
+        add_rec(
+            category="medium_risk_action",
+            severity="warning",
+            threat="Email shows moderate risk indicators.",
+            action="Exercise caution. Verify sender through trusted channel before responding.",
         )
-        add(
-            "info",
-            "If anything looks unexpected, forward the message to security for review.",
-            key="forward_security",
+        add_rec(
+            category="forward_security",
+            severity="info",
+            threat="Some elements of this email warrant review.",
+            action="If anything looks unexpected, forward to security for review.",
         )
     else:
-
-        if not serious_signals_present and not recs:
-            add(
-                "info",
-                "No strong automated threat indicators were detected. Review unexpected requests before taking action.",
-                key="no_strong_threats",
+        # Low risk branch
+        if not serious_signals_present and not recs_structured:
+            add_rec(
+                category="no_threats",
+                severity="info",
+                threat="No strong automated threat indicators were detected.",
+                action="Review unexpected requests before taking action.",
             )
 
-    if not recs:
-        add(
-            "info",
-            "No strong automated threat indicators were detected. Review unexpected requests before taking action.",
-            key="fallback_low_risk",
+    # Fallback if completely empty
+    if not recs_structured:
+        add_rec(
+            category="fallback_review",
+            severity="info",
+            threat="Email analysis is inconclusive.",
+            action="Review unexpected requests before taking action.",
         )
 
-    ordered = sorted(recs.values(), key=lambda item: (item[0], item[2]))
-    return [item[1] for item in ordered[:max_recommendations]]
+    # === PHASE 10: DEDUPLICATION & SORTING ===
+    merged_recs = _merge_recommendations(recs_structured)
+
+    # Sort by severity (critical=0, warning=1, info=2), maintaining category order
+    severity_order = {"critical": 0, "warning": 1, "info": 2}
+    sorted_recs = sorted(
+        merged_recs,
+        key=lambda r: (
+            severity_order.get(r.get("severity", "info"), 2),
+            recs_structured.index(r) if r in recs_structured else -1,
+        ),
+    )
+
+    # === PHASE 11: FORMAT FOR OUTPUT  ===
+    # Convert structured format to legacy emoji-prefixed strings for backward compatibility
+    return [
+        _format_recommendation_legacy(rec)
+        for rec in sorted_recs[: max(1, max_recommendations)]
+    ]
 
 
 def _call_header_spoof(
