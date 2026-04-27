@@ -16,7 +16,26 @@ import {
 } from "./context/AppContext";
 import { ThemeProvider } from "./context/ThemeContext";
 
-const DEFAULT_TIMEOUT_MS = 120_000; // 120s to allow large files with many URLs to complete
+const DEFAULT_TIMEOUT_MS = 120_000;
+
+type JsonObject = Record<string, unknown>;
+
+type RecommendationObject = {
+  severity: string;
+  category: string;
+  message: string;
+  action: string;
+};
+
+type RecommendationItem = string | RecommendationObject;
+
+type NormalizedLink = {
+  url: string;
+  domain: string | null;
+  tags: string[];
+  reasons: string[];
+  risk_score?: number;
+};
 
 function normalizeBaseUrl(value?: string): string {
   if (!value) return "";
@@ -72,16 +91,62 @@ function toStringArray(value: unknown): string[] {
     .filter(Boolean);
 }
 
-function toRecommendationArray(value: unknown): any[] {
+function isRecommendationObject(
+  value: unknown,
+): value is Record<string, unknown> {
+  if (!value || typeof value !== "object") return false;
+
+  const obj = value as Record<string, unknown>;
+
+  return (
+    typeof obj.severity === "string" &&
+    typeof obj.message === "string" &&
+    typeof obj.action === "string"
+  );
+}
+
+function toRecommendationArray(value: unknown): RecommendationItem[] {
   if (!Array.isArray(value)) return [];
 
-  return value.filter((item) => {
-    if (typeof item === "object" && item !== null) {
-      return "severity" in item && "message" in item && "action" in item;
-    }
+  return value
+    .map((item): RecommendationItem | null => {
+      // Handle string recommendations
+      if (typeof item === "string") {
+        const trimmed = item.trim();
+        if (!trimmed) return null;
 
-    return typeof item === "string" && String(item).trim();
-  });
+        return {
+          severity: "medium",
+          category: "General",
+          message: trimmed,
+          action: "Review",
+        };
+      }
+
+      // Validate object shape
+      if (!isRecommendationObject(item)) return null;
+
+      const obj = item as Record<string, unknown>;
+
+      const severity =
+        typeof obj.severity === "string" ? obj.severity.trim() : "medium";
+
+      const category =
+        typeof obj.category === "string" ? obj.category.trim() : "General";
+
+      const message = String(obj.message).trim();
+      const action = String(obj.action).trim();
+
+      if (!message || !action) return null;
+
+      return {
+        severity: severity || "medium",
+        category: category || "General",
+        message,
+        action,
+      };
+    })
+    .filter((item): item is RecommendationItem => item !== null);
 }
 
 function toNumber(value: unknown, fallback = 0): number {
@@ -89,16 +154,16 @@ function toNumber(value: unknown, fallback = 0): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
-function toLinkArray(value: unknown) {
+function toLinkArray(value: unknown): NormalizedLink[] {
   if (!Array.isArray(value)) return [];
 
   return value
-    .filter((item): item is Record<string, unknown> =>
+    .filter((item): item is JsonObject =>
       Boolean(item && typeof item === "object"),
     )
     .map((item) => ({
       url: String(item.url ?? "").trim(),
-      domain: item.domain == null ? null : String(item.domain),
+      domain: item.domain == null ? null : String(item.domain).trim() || null,
       tags: toStringArray(item.tags),
       reasons: toStringArray(item.reasons),
       risk_score:
@@ -125,45 +190,70 @@ function normalizeRiskLabel(value: unknown, score: number): string {
 }
 
 function normalizeResponse(data: unknown): AnalysisResult {
-  const obj = (data && typeof data === "object" ? data : {}) as Record<
-    string,
-    unknown
-  >;
-  const scoresObj =
+  const obj: JsonObject =
+    data && typeof data === "object" ? (data as JsonObject) : {};
+
+  const scoresObj: JsonObject | undefined =
     obj.scores && typeof obj.scores === "object"
-      ? (obj.scores as Record<string, unknown>)
+      ? (obj.scores as JsonObject)
       : undefined;
-  const signalsObj =
+
+  const signalsObj: JsonObject | undefined =
     obj.signals && typeof obj.signals === "object"
-      ? (obj.signals as Record<string, unknown>)
+      ? (obj.signals as JsonObject)
       : undefined;
-  const verdictObj =
+
+  const verdictObj: JsonObject | undefined =
     obj.verdict && typeof obj.verdict === "object"
-      ? (obj.verdict as Record<string, unknown>)
+      ? (obj.verdict as JsonObject)
       : undefined;
-  const messageObj =
+
+  const messageObj: JsonObject | undefined =
     obj.message && typeof obj.message === "object"
-      ? (obj.message as Record<string, unknown>)
+      ? (obj.message as JsonObject)
       : undefined;
-  const components =
+
+  const components: JsonObject | undefined =
     scoresObj?.components && typeof scoresObj.components === "object"
-      ? (scoresObj.components as Record<string, unknown>)
+      ? (scoresObj.components as JsonObject)
       : undefined;
+
   const rawScore = toNumber(
     verdictObj?.score ?? obj.risk_score ?? obj.score ?? scoresObj?.overall ?? 0,
   );
+
   const suspiciousLinks = toLinkArray(
     signalsObj?.suspicious_links ?? obj.suspicious_links ?? obj.link_risks,
   );
+
   const matchedPhrases = uniqueStrings(
     toStringArray(signalsObj?.matched_phrases ?? obj.matched_phrases),
   );
+
   const suspiciousWords = uniqueStrings(
     toStringArray(signalsObj?.suspicious_words ?? obj.suspicious_words),
   );
+
   const recommendations = toRecommendationArray(
     obj.recommendations ?? obj.suggestions,
   );
+
+  const weightsObj =
+    scoresObj?.weights && typeof scoresObj.weights === "object"
+      ? (scoresObj.weights as JsonObject)
+      : undefined;
+
+  const headerSpoofingObj =
+    signalsObj?.header_spoofing &&
+    typeof signalsObj.header_spoofing === "object"
+      ? (signalsObj.header_spoofing as JsonObject)
+      : undefined;
+
+  const contentAnalysisObj =
+    signalsObj?.content_analysis &&
+    typeof signalsObj.content_analysis === "object"
+      ? (signalsObj.content_analysis as JsonObject)
+      : undefined;
 
   return {
     analysis_id: String(
@@ -212,115 +302,70 @@ function normalizeResponse(data: unknown): AnalysisResult {
         ),
         ai: toNumber(components?.ai ?? obj.ai_score ?? scoresObj?.ai),
       },
-      weights:
-        scoresObj?.weights && typeof scoresObj.weights === "object"
-          ? {
-              rules: toNumber(
-                (scoresObj.weights as Record<string, unknown>).rules,
-              ),
-              ai: toNumber((scoresObj.weights as Record<string, unknown>).ai),
-            }
-          : undefined,
+      weights: weightsObj
+        ? {
+            rules: toNumber(weightsObj.rules),
+            ai: toNumber(weightsObj.ai),
+          }
+        : undefined,
     },
     signals: {
       suspicious_links: suspiciousLinks,
       matched_phrases: matchedPhrases,
       suspicious_words: suspiciousWords,
-      header_spoofing:
-        signalsObj?.header_spoofing &&
-        typeof signalsObj.header_spoofing === "object"
-          ? {
-              is_spoofed: Boolean(
-                (signalsObj.header_spoofing as Record<string, unknown>)
-                  .is_spoofed,
-              ),
-              sender_domain:
-                (signalsObj.header_spoofing as Record<string, unknown>)
-                  .sender_domain == null
-                  ? null
-                  : String(
-                      (signalsObj.header_spoofing as Record<string, unknown>)
-                        .sender_domain,
-                    ),
-              reply_to_domain:
-                (signalsObj.header_spoofing as Record<string, unknown>)
-                  .reply_to_domain == null
-                  ? null
-                  : String(
-                      (signalsObj.header_spoofing as Record<string, unknown>)
-                        .reply_to_domain,
-                    ),
-              flags: toStringArray(
-                (signalsObj.header_spoofing as Record<string, unknown>).flags,
-              ),
-              reasons: toStringArray(
-                (signalsObj.header_spoofing as Record<string, unknown>).reasons,
-              ),
-            }
-          : {
-              is_spoofed: false,
-              sender_domain: null,
-              reply_to_domain: null,
-              flags: [],
-              reasons: [],
-            },
-      content_analysis:
-        signalsObj?.content_analysis &&
-        typeof signalsObj.content_analysis === "object"
-          ? {
-              plain_text_length: toNumber(
-                (signalsObj.content_analysis as Record<string, unknown>)
-                  .plain_text_length,
-              ),
-              html_visible_text_length: toNumber(
-                (signalsObj.content_analysis as Record<string, unknown>)
-                  .html_visible_text_length,
-              ),
-              hidden_html_detected: Boolean(
-                (signalsObj.content_analysis as Record<string, unknown>)
-                  .hidden_html_detected,
-              ),
-              quishing_risk: Boolean(
-                (signalsObj.content_analysis as Record<string, unknown>)
-                  .quishing_risk,
-              ),
-              plain_mentions_qr: Boolean(
-                (signalsObj.content_analysis as Record<string, unknown>)
-                  .plain_mentions_qr,
-              ),
-              html_mentions_qr: Boolean(
-                (signalsObj.content_analysis as Record<string, unknown>)
-                  .html_mentions_qr,
-              ),
-              hidden_mentions_qr: Boolean(
-                (signalsObj.content_analysis as Record<string, unknown>)
-                  .hidden_mentions_qr,
-              ),
-              inline_image_count: toNumber(
-                (signalsObj.content_analysis as Record<string, unknown>)
-                  .inline_image_count,
-              ),
-              quishing_hints: toStringArray(
-                (signalsObj.content_analysis as Record<string, unknown>)
-                  .quishing_hints,
-              ),
-            }
-          : {
-              plain_text_length: 0,
-              html_visible_text_length: 0,
-              hidden_html_detected: false,
-              quishing_risk: false,
-              plain_mentions_qr: false,
-              html_mentions_qr: false,
-              hidden_mentions_qr: false,
-              inline_image_count: 0,
-              quishing_hints: [],
-            },
+      header_spoofing: headerSpoofingObj
+        ? {
+            is_spoofed: Boolean(headerSpoofingObj.is_spoofed),
+            sender_domain:
+              headerSpoofingObj.sender_domain == null
+                ? null
+                : String(headerSpoofingObj.sender_domain),
+            reply_to_domain:
+              headerSpoofingObj.reply_to_domain == null
+                ? null
+                : String(headerSpoofingObj.reply_to_domain),
+            flags: toStringArray(headerSpoofingObj.flags),
+            reasons: toStringArray(headerSpoofingObj.reasons),
+          }
+        : {
+            is_spoofed: false,
+            sender_domain: null,
+            reply_to_domain: null,
+            flags: [],
+            reasons: [],
+          },
+      content_analysis: contentAnalysisObj
+        ? {
+            plain_text_length: toNumber(contentAnalysisObj.plain_text_length),
+            html_visible_text_length: toNumber(
+              contentAnalysisObj.html_visible_text_length,
+            ),
+            hidden_html_detected: Boolean(
+              contentAnalysisObj.hidden_html_detected,
+            ),
+            quishing_risk: Boolean(contentAnalysisObj.quishing_risk),
+            plain_mentions_qr: Boolean(contentAnalysisObj.plain_mentions_qr),
+            html_mentions_qr: Boolean(contentAnalysisObj.html_mentions_qr),
+            hidden_mentions_qr: Boolean(contentAnalysisObj.hidden_mentions_qr),
+            inline_image_count: toNumber(contentAnalysisObj.inline_image_count),
+            quishing_hints: toStringArray(contentAnalysisObj.quishing_hints),
+          }
+        : {
+            plain_text_length: 0,
+            html_visible_text_length: 0,
+            hidden_html_detected: false,
+            quishing_risk: false,
+            plain_mentions_qr: false,
+            html_mentions_qr: false,
+            hidden_mentions_qr: false,
+            inline_image_count: 0,
+            quishing_hints: [],
+          },
     },
     recommendations,
     debug:
       obj.debug && typeof obj.debug === "object"
-        ? (obj.debug as Record<string, unknown>)
+        ? (obj.debug as JsonObject)
         : undefined,
   };
 }
@@ -351,8 +396,9 @@ async function analyzeViaBackend(emailText: string): Promise<AnalysisResult> {
       const maybeJson = await response.json().catch(() => null);
       const detail =
         maybeJson && typeof maybeJson === "object" && "detail" in maybeJson
-          ? String((maybeJson as Record<string, unknown>).detail)
+          ? String((maybeJson as JsonObject).detail)
           : `Server responded with status ${response.status}`;
+
       throw new Error(detail);
     } catch (err) {
       lastError = err;
@@ -390,6 +436,7 @@ function DashboardView() {
       })),
     [result],
   );
+
   const recommendations = useMemo(
     () => result?.recommendations ?? [],
     [result],

@@ -13,11 +13,11 @@ import time
 from functools import lru_cache
 from html import unescape
 from html.parser import HTMLParser
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlsplit
 
 import httpx
-import requests
+import requests  # type: ignore[import-untyped]
 
 from app.utils import (
     GLOBAL_SAFE_DOMAINS,
@@ -490,7 +490,6 @@ def _analyze_url_live_cached(normalized_url: str, sender_brand: str) -> Dict[str
     history = list(response.history or [])
     chain = []
 
-    prev_url = normalized_url
     for step in history:
         chain.append(
             {
@@ -502,7 +501,6 @@ def _analyze_url_live_cached(normalized_url: str, sender_brand: str) -> Dict[str
                 "scheme": urlsplit(step.url).scheme.lower(),
             }
         )
-        prev_url = step.url
 
     chain.append(
         {
@@ -553,7 +551,7 @@ def _analyze_url_live_cached(normalized_url: str, sender_brand: str) -> Dict[str
         except Exception:
             text = body.decode("utf-8", errors="replace")
 
-    landing = {"title": None, "text_snippet": None, "forms": []}
+    landing: Dict[str, Any] = {"title": None, "text_snippet": None, "forms": []}
     if _looks_like_html(content_type, body):
         parser = _LandingPageParser()
         landing = parser.parse(text)
@@ -643,7 +641,7 @@ def _analyze_url_live_cached(normalized_url: str, sender_brand: str) -> Dict[str
             )
 
     page_text = " ".join(
-        part
+        str(part)
         for part in [landing.get("title") or "", landing.get("text_snippet") or ""]
         if part
     )
@@ -979,7 +977,7 @@ async def _analyze_url_live_async(
         except Exception:
             text = body.decode("utf-8", errors="replace")
 
-    landing = {"title": None, "text_snippet": None, "forms": []}
+    landing: Dict[str, Any] = {"title": None, "text_snippet": None, "forms": []}
     if _looks_like_html(content_type, body):
         parser = _LandingPageParser()
         landing = parser.parse(text)
@@ -1069,7 +1067,7 @@ async def _analyze_url_live_async(
             )
 
     page_text = " ".join(
-        part
+        str(part)
         for part in [landing.get("title") or "", landing.get("text_snippet") or ""]
         if part
     )
@@ -1376,8 +1374,8 @@ async def analyze_urls_concurrent(
                 for raw, norm in batch
             ]
             batch_results = await asyncio.gather(*tasks, return_exceptions=False)
-            for (_, normalized_url), result in zip(batch, batch_results):
-                result_dict = result if isinstance(result, dict) else {}
+            for (_, normalized_url), batch_result in zip(batch, batch_results):
+                result_dict = batch_result if isinstance(batch_result, dict) else {}
                 results_by_normalized[normalized_url] = result_dict
                 status = _safe_lower(result_dict.get("analysis_status"))
                 if status in {
@@ -1390,9 +1388,9 @@ async def analyze_urls_concurrent(
 
     ordered_results: List[Dict[str, Any]] = []
     for raw_url, normalized_url in unique_pairs:
-        result = results_by_normalized.get(normalized_url)
-        if isinstance(result, dict):
-            ordered_results.append(result)
+        lookup_result = results_by_normalized.get(normalized_url)
+        if isinstance(lookup_result, dict):
+            ordered_results.append(lookup_result)
             continue
         ordered_results.append(
             _build_url_fallback_result(

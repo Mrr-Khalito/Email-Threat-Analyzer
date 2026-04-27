@@ -1,14 +1,12 @@
 from __future__ import annotations
 
 import json
-import ipaddress
 import logging
 import math
 import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
-from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -103,28 +101,20 @@ for key in _REQUIRED_KEYS:
 
 from app.nlp_rules import (  # noqa: E402
     ALL_CATEGORIES,
-    analyze_social_engineering_signals,
     compute_nlp_score,
     detect_pii_requests,
     flag_suspicious_links,
-    extract_hidden_html_text,
 )
 
 from app.utils import (  # noqa: E402
     check_domain_consistency,
     check_header_spoof,
     detect_suspicious_domain,
-    extract_links,
-    get_brand_for_domain,
     get_domain,
     is_ip_url,
     is_plain_http,
     is_shortener,
     normalize_url,
-    parse_attachments_from_raw,
-    extract_email_artifacts_from_raw,
-    qr_payload_seems_phishy,
-    try_decode_qr_from_image_bytes,
 )
 
 # -------------------------------------------------------------------
@@ -254,8 +244,8 @@ def _normalize_ai_prediction(prediction: Any) -> Dict[str, Any]:
             "reasons": ["Invalid AI prediction payload."],
         }
 
-    score_raw = prediction.get("score", prediction.get("ai_score", 0.0))
-    confidence_raw = prediction.get("confidence", score_raw)
+    score_raw: Any = prediction.get("score", prediction.get("ai_score", 0.0))
+    confidence_raw: Any = prediction.get("confidence", score_raw)
 
     try:
         score_f = float(score_raw)
@@ -607,7 +597,12 @@ def _auth_from_headers(
     received_headers: Optional[Sequence[str]],
     arc_auth_results_headers: Optional[Sequence[str]],
 ) -> Dict[str, Any]:
-    payload = {"is_spoofed": False, "score": 0, "fail_count": 0, "details": {}}
+    payload: Dict[str, Any] = {
+        "is_spoofed": False,
+        "score": 0,
+        "fail_count": 0,
+        "details": {},
+    }
     if not any([from_header, reply_to_header, auth_results_header, received_headers]):
         return payload
 
@@ -637,9 +632,14 @@ def _auth_from_headers(
         payload["score"] = _safe_int(result.get("score", 0), 0)
         payload["fail_count"] = _safe_int(result.get("fail_count", 0), 0)
 
+    details = payload["details"]
+    if not isinstance(details, dict):
+        details = {}
+        payload["details"] = details
+
     for key in ("spf", "dkim", "dmarc", "from_replyto_mismatch", "origin_private_ip"):
         if key in result:
-            payload["details"][key] = result[key]
+            details[key] = result[key]
 
     return payload
 
@@ -686,30 +686,44 @@ def analyze_attachment_signals(attachments: Optional[List[Any]]) -> Dict[str, An
         if isinstance(att, dict):
             filename = str(att.get("filename") or att.get("name") or "")
             content_type = str(att.get("content_type") or "").lower()
-            payload = att.get("payload_bytes") or b""
+
             qr_payloads = list(att.get("qr_payloads") or [])
             qr_detected = bool(att.get("qr_detected") or qr_payloads)
-            qr_findings = list(att.get("qr_findings") or [])
+
+            qr_findings_raw = att.get("qr_findings")
+            qr_findings: List[Dict[str, Any]] = (
+                list(qr_findings_raw) if isinstance(qr_findings_raw, list) else []
+            )
+
             qr_suspicious = any(
                 _safe_lower((f or {}).get("verdict")) in {"suspicious", "malicious"}
                 for f in qr_findings
                 if isinstance(f, dict)
             )
+
             qr_phishy = bool(att.get("qr_phishing_risk") or qr_suspicious)
+
             is_inline = bool(att.get("is_inline"))
             is_attachment = bool(att.get("is_attachment", True))
+
             size = _safe_int(att.get("size", 0), 0)
-            url_analysis_results = list(att.get("url_analysis_results") or [])
+
+            url_results_raw = att.get("url_analysis_results")
+            url_analysis_results: List[Dict[str, Any]] = (
+                list(url_results_raw) if isinstance(url_results_raw, list) else []
+            )
+
             verdict_raw = att.get("verdict")
             verdict_obj: Dict[str, Any] = (
                 verdict_raw if isinstance(verdict_raw, dict) else {}
             )
+
             attachment_verdict = _safe_lower(verdict_obj.get("label", ""))
             attachment_verdict_score = _safe_int(verdict_obj.get("score", 0), 0)
+
         else:
             filename = str(att or "")
             content_type = ""
-            payload = b""
             qr_payloads = []
             qr_findings = []
             qr_suspicious = False
@@ -724,19 +738,24 @@ def analyze_attachment_signals(attachments: Optional[List[Any]]) -> Dict[str, An
 
         ext = _file_extension(filename)
         name_l = filename.lower()
+
         keywords = [kw for kw in SUSPICIOUS_FILENAME_KEYWORDS if kw and kw in name_l]
         double_ext = bool(re.search(r"\.[a-z0-9]{1,5}\.[a-z0-9]{1,5}$", name_l))
+
         archive = ext in ARCHIVE_EXTS or content_type in {
             "application/zip",
             "application/x-7z-compressed",
             "application/x-rar-compressed",
         }
+
         macro = ext in MACRO_ENABLED_EXTS
         risky = ext in HIGH_RISK_EXTENSIONS
         safe_small = ext in SAFE_SMALL_EXTS
+
         hint_hits = [h for h in _ATTACHMENT_RISK_HINTS if h in name_l]
 
         score = 0
+
         if risky:
             score = max(score, 92)
         if double_ext:
@@ -767,11 +786,13 @@ def analyze_attachment_signals(attachments: Optional[List[Any]]) -> Dict[str, An
             for row in url_analysis_results
             if isinstance(row, dict) and _safe_lower(row.get("verdict")) == "malicious"
         )
+
         suspicious_url_count = sum(
             1
             for row in url_analysis_results
             if isinstance(row, dict) and _safe_lower(row.get("verdict")) == "suspicious"
         )
+
         benign_url_count = sum(
             1
             for row in url_analysis_results
@@ -825,8 +846,10 @@ def analyze_attachment_signals(attachments: Optional[List[Any]]) -> Dict[str, An
             "verdict": attachment_verdict,
             "score": clamp_score(score),
         }
+
         items.append(item)
         file_scores.append(clamp_score(score))
+
         if qr_detected or qr_phishy or qr_suspicious:
             qr_hits.append(item)
 

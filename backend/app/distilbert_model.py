@@ -69,26 +69,36 @@ QUOTE_MARKERS = (
     "original message",
 )
 
+_torch: Any = None
 try:
-    import torch  # type: ignore
+    import torch as _torch_imported  # type: ignore
 except Exception as exc:  # pragma: no cover
-    torch = None  # type: ignore
     logger.warning("PyTorch unavailable: %s", exc)
+else:
+    _torch = _torch_imported
+
+torch: Any | None = _torch
 
 if torch is not None:
     try:
-        import torch.multiprocessing as torch_mp  # type: ignore
+        import torch.multiprocessing as _torch_mp  # type: ignore
 
         # Prefer file-system backed sharing to reduce semaphore pressure.
-        torch_mp.set_sharing_strategy("file_system")
+        _torch_mp.set_sharing_strategy("file_system")
     except Exception:
         pass
 
+AutoModelForSequenceClassification: Any
+AutoTokenizer: Any
+
 try:
-    from transformers import AutoModelForSequenceClassification, AutoTokenizer  # type: ignore
+    from transformers import (  # type: ignore
+        AutoModelForSequenceClassification,
+        AutoTokenizer,
+    )
 except Exception as exc:  # pragma: no cover
-    AutoModelForSequenceClassification = None  # type: ignore
-    AutoTokenizer = None  # type: ignore
+    AutoModelForSequenceClassification = None
+    AutoTokenizer = None
     logger.warning("Transformers unavailable: %s", exc)
 
 _model_instance: Optional["DistilBERTModel"] = None
@@ -154,8 +164,8 @@ class DistilBERTModel:
         self.max_length_override = self._resolve_max_length_override()
         self.local_model_candidates = self._resolve_local_model_candidates()
 
-        self.tokenizer = None
-        self.model = None
+        self.tokenizer: Any | None = None
+        self.model: Any | None = None
         self.id2label: Dict[int, str] = {}
         self.phishing_label_id: Optional[int] = None
         self.legit_label_id: Optional[int] = None
@@ -257,8 +267,10 @@ class DistilBERTModel:
                 **model_kwargs,
             )
 
-        self.model.to(self.device)
-        self.model.eval()
+        model = self.model
+        assert model is not None
+        model.to(self.device)
+        model.eval()
 
         self.max_length = self._get_max_length()
         self.id2label = self._get_id2label()

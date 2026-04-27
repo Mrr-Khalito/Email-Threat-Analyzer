@@ -251,7 +251,7 @@ def is_domain_whitelisted(domain: Optional[str]) -> bool:
         pass
     if domain in getattr(u, "GLOBAL_SAFE_DOMAINS", set()):
         return True
-    trusted = getattr(u, "TRUSTED_DOMAINS", set())
+    trusted: Set[str] = set(getattr(u, "TRUSTED_DOMAINS", set()))
     if domain in trusted:
         return True
     for bd in getattr(u, "KNOWN_BRANDS", {}).values():
@@ -352,7 +352,7 @@ def detect_homograph(domain: str, brand: Optional[str]) -> Dict[str, Any]:
     try:
         return u.detect_homograph(domain, brand)
     except Exception:
-        res = {
+        res: Dict[str, Any] = {
             "mixed_scripts": False,
             "normalized": None,
             "puny_decoded": None,
@@ -473,10 +473,10 @@ def flag_suspicious_links(
     flagged: Set[str] = set()
     for link in links or []:
         try:
-            l = u.normalize_url(link)
-            det = detect_suspicious_domain(l, sender_brand=sender_brand)
+            url = u.normalize_url(link)
+            det = detect_suspicious_domain(url, sender_brand=sender_brand)
             if det.get("is_suspicious"):
-                flagged.add(l)
+                flagged.add(url)
         except Exception:
             try:
                 flagged.add(u.normalize_url(link))
@@ -701,9 +701,7 @@ def detect_suspicious_domain(
             if sender_brand in substituted and sender_brand not in domain_norm:
                 reasons.append("homograph")
                 tags.append("homograph")
-            digits_to_letters = domain_norm.translate(
-                str.maketrans({"0": "o", "1": "i", "3": "e", "5": "s", "7": "t"})
-            )
+            digits_to_letters = domain_norm.translate(str.maketrans("01357", "oiest"))
             if sender_brand in digits_to_letters and sender_brand not in domain_norm:
                 reasons.append("digit_substitution")
                 tags.append("digit_substitution")
@@ -738,11 +736,11 @@ def detect_suspicious_domain(
 
 def short_link_expand_hint(link: str) -> Dict[str, Any]:
     try:
-        l = u.normalize_url(link)
+        url = u.normalize_url(link)
     except Exception:
-        l = link or ""
-    dom = u.get_domain(l)
-    is_short = dom in getattr(u, "SHORTENER_DOMAINS", set()) or u.is_shortener(l)
+        url = link or ""
+    dom = u.get_domain(url)
+    is_short = dom in getattr(u, "SHORTENER_DOMAINS", set()) or u.is_shortener(url)
     if is_short:
         return {
             "is_shortener": True,
@@ -818,7 +816,7 @@ def _hidden_html_risk_score(
     score = 0
     reasons: List[str] = []
 
-    html_norm = _normalize_text(html_text)
+    _normalize_text(html_text)
     hidden_joined = _normalize_text(" ".join(hidden_fragments or []))
 
     # Only count hidden content if it actually carries coercive or credential cues.
@@ -877,7 +875,7 @@ def _build_phrase_weights_and_categories(
     for cat, payload in groups.items():
         categories.setdefault(cat, [])
         if isinstance(payload, dict):
-            items = payload.items()
+            items: Iterable[Tuple[Any, Any]] = payload.items()
         elif isinstance(payload, list):
             items = [(phrase, None) for phrase in payload]
         else:
@@ -1012,7 +1010,7 @@ QR_LURE_PATTERNS = [
 
 
 def detect_pii_requests(text: str) -> Set[str]:
-    found = set()
+    found: Set[str] = set()
     if not text:
         return found
     for key, rx in _PII_PATTERNS.items():
@@ -1148,11 +1146,11 @@ def contextual_keyword_score(
     if flagged_link_count:
         score += flagged_link_count * 28
 
-    for l in links:
-        if u.is_shortener(l):
+    for url in links:
+        if u.is_shortener(url):
             score += 10
 
-        dom = u.get_domain(l)
+        dom = u.get_domain(url)
         candidate_brand = get_brand_for_domain_cached(dom)
         if candidate_brand is None:
             for t in list(brand_tokens)[:20]:
@@ -1173,7 +1171,7 @@ def contextual_keyword_score(
             except Exception:
                 pass
 
-        feat = compute_url_feature_breakdown(l, sender_brand=candidate_brand)
+        feat = compute_url_feature_breakdown(url, sender_brand=candidate_brand)
         if feat.get("percent_encoding_count", 0) >= 2 or feat.get(
             "has_invalid_percent_encoding"
         ):
@@ -1183,7 +1181,7 @@ def contextual_keyword_score(
         if feat.get("length", 0) > 120:
             score += 5
 
-        bs = detect_brand_stuffing(l, candidate_brand)
+        bs = detect_brand_stuffing(url, candidate_brand)
         if bs.get("score"):
             score += int(bs["score"])
 
@@ -1236,15 +1234,15 @@ def compute_nlp_score_details(
     short_hints = []
     url_features = []
 
-    for l in links:
-        dom = u.get_domain(l)
+    for url in links:
+        dom = u.get_domain(url)
         brand_guess = get_brand_for_domain_cached(dom)
-        bs = detect_brand_stuffing(l, brand_guess)
+        bs = detect_brand_stuffing(url, brand_guess)
         if bs.get("count", 0) > 1:
-            brand_stuffing_list.append({"url": l, "details": bs})
-        short_hints.append({"url": l, "short_hint": short_link_expand_hint(l)})
+            brand_stuffing_list.append({"url": url, "details": bs})
+        short_hints.append({"url": url, "short_hint": short_link_expand_hint(url)})
         url_features.append(
-            {"url": l, "features": compute_url_feature_breakdown(l, brand_guess)}
+            {"url": url, "features": compute_url_feature_breakdown(url, brand_guess)}
         )
 
     hidden_risk, hidden_reasons = _hidden_html_risk_score(html_text or "", hidden)
@@ -1547,7 +1545,7 @@ def qr_payload_seems_phishy(payload: str) -> bool:
 def detect_qr_phishing_from_attachments(
     attachments: Sequence[Dict[str, Any]],
 ) -> Dict[str, Any]:
-    result = {
+    result: Dict[str, Any] = {
         "qr_candidates": [],
         "decoded_payloads": [],
         "phishy_payloads": [],
@@ -1843,7 +1841,6 @@ def analyze_email_rules_from_raw(raw_email: bytes) -> Dict[str, Any]:
     plain_text = artifacts.get("plain_text", "") or ""
     html_text = artifacts.get("html_text", "") or ""
     hidden = artifacts.get("hidden_text", []) or []
-    links = artifacts.get("links", []) or []
     combined_text = plain_text + "\n" + _extract_visible_text_from_html(html_text)
 
     nlp = compute_nlp_score_details(combined_text, html_text=html_text)

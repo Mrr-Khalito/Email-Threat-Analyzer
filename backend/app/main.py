@@ -9,7 +9,7 @@ import threading
 import time
 import warnings
 from contextlib import asynccontextmanager, suppress
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
 from fastapi import FastAPI, File, HTTPException, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -43,7 +43,6 @@ def _install_resource_tracker_hooks() -> None:
         return
 
     original_register = rt.register
-    original_unregister = rt.unregister
 
     def _register(name: str, rtype: str) -> None:
         try:
@@ -63,8 +62,6 @@ def install_semaphore_tracker_hook() -> None:
 
     if _MAILGUARD_SEMAPHORE_HOOK_INSTALLED:
         return
-
-    import multiprocessing.resource_tracker as rt
 
     original_unregister = rt.unregister
     original_register = rt.register
@@ -425,7 +422,7 @@ async def root() -> Dict[str, str]:
 
 @app.get("/health")
 async def health() -> Dict[str, Any]:
-    model = getattr(app.state, "distilbert_model", None)
+    getattr(app.state, "distilbert_model", None)
     return {
         "status": "ok",
         "model_status": _model_status(app),

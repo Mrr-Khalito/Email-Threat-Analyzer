@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import ipaddress
 import io
 import json
 import logging
@@ -55,37 +54,65 @@ from app.url_analysis import (
     explain_url_analysis,
 )
 
+_Image: Any = None
+_ImageOps: Any = None
 try:
-    from PIL import Image, ImageOps
+    from PIL import Image as _Image_imported, ImageOps as _ImageOps_imported  # type: ignore
 except Exception:  # pragma: no cover - optional dependency
-    Image = None  # type: ignore[assignment]
-    ImageOps = None  # type: ignore[assignment]
+    pass
+else:
+    _Image = _Image_imported
+    _ImageOps = _ImageOps_imported
+Image: Any | None = _Image
+ImageOps: Any | None = _ImageOps
 
+_cv2: Any = None
 try:
-    import cv2  # type: ignore
+    import cv2 as _cv2_imported  # type: ignore
 except Exception:  # pragma: no cover - optional dependency
-    cv2 = None  # type: ignore[assignment]
+    pass
+else:
+    _cv2 = _cv2_imported
+cv2: Any | None = _cv2
 
+_np: Any = None
 try:
-    import numpy as np  # type: ignore
+    import numpy as _np_imported  # type: ignore
 except Exception:  # pragma: no cover - optional dependency
-    np = None  # type: ignore[assignment]
+    pass
+else:
+    _np = _np_imported
+np: Any | None = _np
 
+_zbar_decode: Any = None
 try:
-    from pyzbar.pyzbar import decode as zbar_decode  # type: ignore
+    from pyzbar.pyzbar import decode as _zbar_decode_imported  # type: ignore
 except Exception:  # pragma: no cover - optional dependency
-    zbar_decode = None  # type: ignore[assignment]
+    pass
+else:
+    _zbar_decode = _zbar_decode_imported
+zbar_decode: Any | None = _zbar_decode
 
+_PdfReader: Any = None
 try:
-    from pypdf import PdfReader  # type: ignore
+    from pypdf import PdfReader as _PdfReader_imported  # type: ignore
 except Exception:  # pragma: no cover - optional dependency
-    PdfReader = None  # type: ignore[assignment]
+    pass
+else:
+    _PdfReader = _PdfReader_imported
+PdfReader: Any | None = _PdfReader
 
+_BeautifulSoup: Any = None
+_Comment: Any = None
 try:
-    from bs4 import BeautifulSoup, Comment  # type: ignore
+    from bs4 import BeautifulSoup as _BeautifulSoup_imported, Comment as _Comment_imported  # type: ignore
 except Exception:  # pragma: no cover - optional dependency
-    BeautifulSoup = None  # type: ignore[assignment]
-    Comment = None  # type: ignore[assignment]
+    pass
+else:
+    _BeautifulSoup = _BeautifulSoup_imported
+    _Comment = _Comment_imported
+BeautifulSoup: Any | None = _BeautifulSoup
+Comment: Any | None = _Comment
 
 logger = logging.getLogger(__name__)
 
@@ -988,14 +1015,14 @@ def _extract_attachment_text_preview(
         return preview_text[:MAX_ATTACHMENT_TEXT_PREVIEW_CHARS], "text_attachment"
 
     if _looks_like_docx_attachment(content_type, file_ext):
-        preview_text = _extract_docx_text_preview(raw)
-        if preview_text:
-            return preview_text, "docx_xml"
+        docx_preview_text = _extract_docx_text_preview(raw)
+        if docx_preview_text:
+            return docx_preview_text, "docx_xml"
 
     if _looks_like_pdf_attachment(content_type, file_ext):
-        preview_text = _extract_pdf_text_preview(raw)
-        if preview_text:
-            return preview_text, "pdf_text"
+        pdf_preview_text = _extract_pdf_text_preview(raw)
+        if pdf_preview_text:
+            return pdf_preview_text, "pdf_text"
 
     return None, None
 
@@ -1843,7 +1870,7 @@ def _extract_visible_and_hidden_html_dom(
             or "www." in link_text_lower
             or (
                 "." in link_text_lower
-                and not " " in link_text_lower
+                and " " not in link_text_lower
                 and len(link_text_lower) > 5
             )
         )
@@ -2109,7 +2136,6 @@ def _parse_message(email_text: Any) -> Message:
 
 def _safe_get_content(part: Message) -> Optional[str]:
     try:
-        # type: ignore - Message.get_content() exists at runtime but not in type stubs
         payload = part.get_content()  # type: ignore[attr-defined]
     except Exception:
         payload = None
@@ -3239,7 +3265,7 @@ def _compute_live_priority_score(
     score = 0
     tag_set = {_safe_lower(tag) for tag in tags}
     reason_set = {_safe_lower(reason) for reason in reasons}
-    joined = _safe_lower(url)
+    _safe_lower(url)
 
     if "blacklisted" in tag_set:
         return 100
@@ -3565,9 +3591,20 @@ async def enrich_links_async(
     enriched: List[Dict[str, Any]] = []
     for entry in entries:
         url = str(entry.get("url") or "")
-        domain = entry.get("domain")
-        tags = list(entry.get("tags") or [])
-        reasons = list(entry.get("reasons") or [])
+        domain = str(entry.get("domain") or "")
+        tags_raw = entry.get("tags")
+        tags = (
+            list(tags_raw)
+            if isinstance(tags_raw, Sequence) and not isinstance(tags_raw, (str, bytes))
+            else []
+        )
+        reasons_raw = entry.get("reasons")
+        reasons = (
+            list(reasons_raw)
+            if isinstance(reasons_raw, Sequence)
+            and not isinstance(reasons_raw, (str, bytes))
+            else []
+        )
         normalized_url = str(entry.get("normalized_url") or "")
         whitelisted = bool(entry.get("whitelisted"))
 
@@ -4296,12 +4333,18 @@ def _enrich_attachments_with_url_intelligence(
         ),
     }
 
+    hints_raw = qr_summary.get("hints")
     return {
         "attachments": enriched_items,
         "decoded_qr_payload_urls": _normalize_url_list(decoded_qr_urls),
         "qr_summary": qr_summary,
         "quishing_risk": bool(qr_phishy_items),
-        "quishing_hints": _unique_str_list(qr_summary.get("hints") or []),
+        "quishing_hints": (
+            _unique_str_list(hints_raw)
+            if isinstance(hints_raw, Sequence)
+            and not isinstance(hints_raw, (str, bytes))
+            else []
+        ),
     }
 
 

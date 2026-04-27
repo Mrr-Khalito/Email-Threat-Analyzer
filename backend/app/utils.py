@@ -8,7 +8,6 @@ import logging
 import math
 import re
 import unicodedata
-from dataclasses import dataclass
 from email import policy
 from email.parser import BytesParser
 from functools import lru_cache
@@ -16,18 +15,23 @@ from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
 from difflib import SequenceMatcher
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
-from urllib.parse import unquote, urlparse, urlsplit, urlunsplit
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from types import ModuleType
+from urllib.parse import unquote, urlparse, urlsplit, urlunsplit, parse_qsl, quote
 
 logger = logging.getLogger(__name__)
 
+_tldextract: Optional[ModuleType]
+
 try:
-    import tldextract  # type: ignore
+    import tldextract as _tldextract  # type: ignore
 
     _HAVE_TLDEXTRACT = True
 except Exception:
-    tldextract = None
+    _tldextract = None
     _HAVE_TLDEXTRACT = False
+
+tldextract: Optional[ModuleType] = _tldextract
 
 
 # ---------------------------------------------------------------------
@@ -338,7 +342,7 @@ def _first_global_ip_from_received(
     for entry in reversed(ips_found or []):
         if entry.get("is_global"):
             return entry
-    return (ips_found or [None])[-1] if ips_found else None
+    return ips_found[-1] if ips_found else None
 
 
 def _brand_candidates(brand: str) -> List[str]:
@@ -605,14 +609,6 @@ KEYWORD_MULTIPLIERS: Dict[str, float] = datasets.keyword_multipliers
 # ---------------------------------------------------------------------
 # Domain / URL normalization
 # ---------------------------------------------------------------------
-import ipaddress
-import logging
-import re
-from difflib import SequenceMatcher
-from functools import lru_cache
-from html.parser import HTMLParser
-from typing import Any, Dict, List, Optional, Set, Tuple
-from urllib.parse import parse_qsl, quote, unquote, urlsplit, urlunsplit, urlparse
 
 logger = logging.getLogger(__name__)
 
@@ -672,9 +668,9 @@ def _extract_root_domain_fallback(host: str) -> str:
     except Exception:
         pass
 
-    if _HAVE_TLDEXTRACT:
+    if _HAVE_TLDEXTRACT and tldextract is not None:
         try:
-            res = tldextract.extract(host)  # type: ignore[attr-defined]
+            res = tldextract.extract(host)
             if res.domain and res.suffix:
                 return f"{res.domain}.{res.suffix}"
             if res.domain:
@@ -728,9 +724,7 @@ def _safe_replace_lookalikes(host: str) -> str:
     if replaced:
         return _safe_lower(replaced)
     # Conservative fallback only.
-    return host.translate(
-        str.maketrans({"0": "o", "1": "l", "3": "e", "5": "s", "7": "t"})
-    )
+    return host.translate(str.maketrans("01357", "olest"))
 
 
 def _safe_percent_decode_component(value: str) -> str:
@@ -860,9 +854,9 @@ def get_domain_parts(domain: Optional[str]) -> Dict[str, Optional[str]]:
     except Exception:
         pass
 
-    if _HAVE_TLDEXTRACT:
+    if _HAVE_TLDEXTRACT and tldextract is not None:
         try:
-            res = tldextract.extract(domain)  # type: ignore[attr-defined]
+            res = tldextract.extract(domain)
             sub = res.subdomain or None
             root = (
                 f"{res.domain}.{res.suffix}"
@@ -1132,7 +1126,7 @@ def analyze_url_features(url: str, brand: Optional[str] = None) -> Dict[str, Any
 
     decoded_path = _safe_percent_decode_component(path)
     decoded_query = _safe_percent_decode_component(query)
-    decoded_full = f"{decoded_path} {decoded_query}".lower()
+    f"{decoded_path} {decoded_query}".lower()
 
     similarity = (
         compute_brand_similarity_score(unicode_host or host, brand) if brand else None
@@ -1347,7 +1341,7 @@ def analyze_domain_identity(
         (mixed and confusables)
         or (
             brand
-            and brand_similarity.get("score", 0) >= 88
+            and int(brand_similarity.get("score") or 0) >= 88
             and bool(confusables)
             and not _domains_relaxed_aligned(
                 unicode_domain or normalized or "", KNOWN_BRANDS.get(brand)
@@ -1492,9 +1486,7 @@ def _get_brand_for_domain(domain: Optional[str]) -> Optional[str]:
         if _brand_token_matches(substituted, brand):
             return brand
 
-    digits_to_letters = domain.translate(
-        str.maketrans({"0": "o", "1": "i", "3": "e", "5": "s", "7": "t"})
-    )
+    digits_to_letters = domain.translate(str.maketrans("01357", "oiest"))
     for brand in KNOWN_BRANDS.keys():
         if _brand_token_matches(digits_to_letters, brand):
             return brand
@@ -2304,9 +2296,9 @@ def try_decode_qr_from_image_bytes(image_bytes: bytes) -> List[str]:
         from pyzbar.pyzbar import decode as zbar_decode  # type: ignore
         import io
 
-        img = Image.open(io.BytesIO(image_bytes))
+        pil_img = Image.open(io.BytesIO(image_bytes))
         results = []
-        for item in zbar_decode(img):
+        for item in zbar_decode(pil_img):
             try:
                 data = item.data.decode("utf-8", errors="replace")
                 if data:
@@ -2687,7 +2679,11 @@ def check_header_spoof(
     if dmarc_status == "none":
         reasons.append("no_dmarc_header")
 
-    reasons.extend(identity_correlation.get("reasoning") or [])
+    identity_reasoning_raw = identity_correlation.get("reasoning")
+    if isinstance(identity_reasoning_raw, Sequence) and not isinstance(
+        identity_reasoning_raw, (str, bytes)
+    ):
+        reasons.extend(str(item) for item in identity_reasoning_raw if item is not None)
     reasons.extend(str(m.get("reason")) for m in mismatches if m.get("reason"))
 
     auth_score = compute_auth_technical_score(parsed_auth)
@@ -2891,9 +2887,7 @@ def detect_suspicious_domain(
             domain_norm == canonical or domain_norm.endswith("." + canonical)
         ):
             substituted = _replace_lookalikes_cached(domain_norm)
-            digits_to_letters = domain_norm.translate(
-                str.maketrans({"0": "o", "1": "i", "3": "e", "5": "s", "7": "t"})
-            )
+            digits_to_letters = domain_norm.translate(str.maketrans("01357", "oiest"))
             if sender_brand in substituted and sender_brand not in domain_norm:
                 reasons.append("homograph")
                 tags.append("homograph")
