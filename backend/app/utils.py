@@ -96,7 +96,7 @@ def _load_json_file(path: Path) -> Any:
 
 
 def _safe_lower(value: Any) -> str:
-    return str(value or "").strip().lower()
+    return "" if value is None else str(value).strip().lower()
 
 
 def _strip_trailing_dot(domain: str) -> str:
@@ -627,10 +627,6 @@ def _call_if_exists(name: str, *args, default=None, **kwargs):
     return default
 
 
-def _safe_lower(value: Any) -> str:
-    return "" if value is None else str(value).strip().lower()
-
-
 def _strip_edge_punctuation(value: str) -> str:
     if not value:
         return ""
@@ -692,7 +688,7 @@ def _extract_root_domain_fallback(host: str) -> str:
     return ".".join(labels[-2:])
 
 
-def _normalize_host_for_analysis(host: str) -> str:
+def _normalize_host_for_analysis(host: Optional[str]) -> str:
     host = _safe_lower(host)
     if not host:
         return ""
@@ -705,7 +701,9 @@ def _normalize_host_for_analysis(host: str) -> str:
         pass
 
     host = host.strip("[]")
-    host = _call_if_exists("_normalize_domain_name", host, default=host)
+    normalized_host = _call_if_exists("_normalize_domain_name", host, default=host)
+    if isinstance(normalized_host, str):
+        host = normalized_host
     host = _safe_lower(host)
 
     # Keep punycode as ASCII for evidence stability; decode only for comparison/display.
@@ -741,7 +739,10 @@ def _safe_percent_decode_component(value: str) -> str:
     fn = globals().get("safe_percent_decode_component")
     if callable(fn):
         try:
-            return fn(value)
+            decoded = fn(value)
+            if isinstance(decoded, str):
+                return decoded
+            return value
         except Exception as exc:
             logger.debug("safe_percent_decode_component failed for %r: %s", value, exc)
     try:
@@ -1329,7 +1330,10 @@ def analyze_domain_identity(
     punycode_domain = _domain_to_punycode(normalized or original)
     unicode_domain = _safe_decode_punycode(punycode_domain or normalized or "")
     script_type = _domain_script_type(unicode_domain or normalized)
-    mixed = bool(script_type == "mixed" or detect_mixed_scripts(unicode_domain or normalized or "").get("mixed"))
+    mixed = bool(
+        script_type == "mixed"
+        or detect_mixed_scripts(unicode_domain or normalized or "").get("mixed")
+    )
     confusables = _confusable_characters(unicode_domain or normalized)
 
     brand = expected_brand or _detect_impersonation_target(unicode_domain or normalized)
@@ -1345,7 +1349,9 @@ def analyze_domain_identity(
             brand
             and brand_similarity.get("score", 0) >= 88
             and bool(confusables)
-            and not _domains_relaxed_aligned(unicode_domain or normalized or "", KNOWN_BRANDS.get(brand))
+            and not _domains_relaxed_aligned(
+                unicode_domain or normalized or "", KNOWN_BRANDS.get(brand)
+            )
         )
     )
 
@@ -1427,7 +1433,9 @@ def detect_homograph(domain: str, brand: Optional[str]) -> Dict[str, Any]:
         "brand_similarity": analysis.get("brand_similarity"),
         "homograph_detected": bool(analysis.get("homograph_detected")),
         "script_type": analysis.get("script_type"),
-        "confusable_characters_detected": analysis.get("confusable_characters_detected", []),
+        "confusable_characters_detected": analysis.get(
+            "confusable_characters_detected", []
+        ),
         "impersonation_target": analysis.get("impersonation_target"),
         "punycode_domain": puny,
     }
@@ -1570,7 +1578,9 @@ def _domain_root(domain: Optional[str]) -> Optional[str]:
     return _safe_lower(parts.get("root") or norm)
 
 
-def _domains_relaxed_aligned(left_domain: Optional[str], right_domain: Optional[str]) -> bool:
+def _domains_relaxed_aligned(
+    left_domain: Optional[str], right_domain: Optional[str]
+) -> bool:
     left_root = _domain_root(left_domain)
     right_root = _domain_root(right_domain)
     return bool(left_root and right_root and left_root == right_root)
@@ -1592,7 +1602,9 @@ def _extract_return_path_domain(return_path_header: Optional[str]) -> Optional[s
     return get_domain_from_email(return_path_header)
 
 
-def _pick_primary_auth_result(results: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+def _pick_primary_auth_result(
+    results: Sequence[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
     if not results:
         return None
 
@@ -1711,7 +1723,11 @@ def _worst_result(results: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
 
 
 def compute_auth_technical_score(parsed_auth: Dict[str, Any]) -> Dict[str, Any]:
-    breakdown = {"spf": None, "dkim": None, "dmarc": None}
+    breakdown: Dict[str, Optional[Dict[str, Any]]] = {
+        "spf": None,
+        "dkim": None,
+        "dmarc": None,
+    }
     score = 0
     fail_count = 0
     missing_count = 0
@@ -1880,7 +1896,11 @@ def parse_received_headers(received_headers: List[str]) -> Dict[str, Any]:
 
     if origin_entry is None:
         for hop in bottom_up_hops:
-            if hop.get("ip") and hop.get("ip_classification") in {"reserved_test", "reserved", "special"}:
+            if hop.get("ip") and hop.get("ip_classification") in {
+                "reserved_test",
+                "reserved",
+                "special",
+            }:
                 origin_entry = hop
                 confidence = "medium"
                 break
@@ -1900,11 +1920,17 @@ def parse_received_headers(received_headers: List[str]) -> Dict[str, Any]:
         "hops_with_ip": sum(1 for hop in hops if hop.get("ip")),
         "internal_hops": sum(1 for hop in hops if hop.get("is_internal_relay")),
         "external_hops": sum(1 for hop in hops if hop.get("is_external_sender")),
-        "malformed_hops": sum(1 for hop in hops if not hop.get("from") and not hop.get("by") and not hop.get("ip")),
+        "malformed_hops": sum(
+            1
+            for hop in hops
+            if not hop.get("from") and not hop.get("by") and not hop.get("ip")
+        ),
     }
 
     origin_ip = origin_entry.get("ip") if origin_entry else None
-    origin_classification = origin_entry.get("ip_classification") if origin_entry else None
+    origin_classification = (
+        origin_entry.get("ip_classification") if origin_entry else None
+    )
     if origin_classification is None and origin_entry:
         origin_classification = origin_entry.get("classification")
 
@@ -1916,9 +1942,15 @@ def parse_received_headers(received_headers: List[str]) -> Dict[str, Any]:
         "ip_classification": origin_classification,
         "origin_confidence": confidence,
         "relay_chain_summary": relay_chain_summary,
-        "origin_is_private": bool(origin_entry.get("is_private")) if origin_entry else None,
-        "origin_is_reserved": bool(origin_entry.get("is_reserved")) if origin_entry else None,
-        "origin_is_global": bool(origin_entry.get("is_global")) if origin_entry else None,
+        "origin_is_private": (
+            bool(origin_entry.get("is_private")) if origin_entry else None
+        ),
+        "origin_is_reserved": (
+            bool(origin_entry.get("is_reserved")) if origin_entry else None
+        ),
+        "origin_is_global": (
+            bool(origin_entry.get("is_global")) if origin_entry else None
+        ),
     }
 
 
@@ -2342,9 +2374,20 @@ def parse_attachments_from_raw(raw_email: bytes) -> List[Dict[str, Any]]:
                 except Exception:
                     payload = b""
 
-            size = len(payload)
-            sha = hashlib.sha256(payload).hexdigest()
-            md5 = hashlib.md5(payload).hexdigest()
+            if isinstance(payload, bytes):
+                payload_bytes = payload
+            elif isinstance(payload, bytearray):
+                payload_bytes = bytes(payload)
+            elif isinstance(payload, memoryview):
+                payload_bytes = payload.tobytes()
+            elif isinstance(payload, str):
+                payload_bytes = payload.encode("utf-8", errors="replace")
+            else:
+                payload_bytes = b""
+
+            size = len(payload_bytes)
+            sha = hashlib.sha256(payload_bytes).hexdigest()
+            md5 = hashlib.md5(payload_bytes).hexdigest()
             ext = (
                 (filename or "").rsplit(".", 1)[-1].lower()
                 if filename and "." in filename
@@ -2359,7 +2402,7 @@ def parse_attachments_from_raw(raw_email: bytes) -> List[Dict[str, Any]]:
                 "webp",
                 "bmp",
             }:
-                qr_payloads = try_decode_qr_from_image_bytes(payload)
+                qr_payloads = try_decode_qr_from_image_bytes(payload_bytes)
 
             attachments.append(
                 {
@@ -2371,7 +2414,7 @@ def parse_attachments_from_raw(raw_email: bytes) -> List[Dict[str, Any]]:
                     "size": size,
                     "sha256": sha,
                     "md5": md5,
-                    "payload_bytes": payload,
+                    "payload_bytes": payload_bytes,
                     "qr_payloads": qr_payloads,
                     "qr_detected": bool(qr_payloads),
                     "qr_phishy": any(qr_payload_seems_phishy(p) for p in qr_payloads),
@@ -2421,8 +2464,12 @@ def check_header_spoof(
             )
 
     spf_view = _summarize_auth_mechanism(parsed_auth.get("spf", []), "spf", from_domain)
-    dkim_view = _summarize_auth_mechanism(parsed_auth.get("dkim", []), "dkim", from_domain)
-    dmarc_view = _summarize_auth_mechanism(parsed_auth.get("dmarc", []), "dmarc", from_domain)
+    dkim_view = _summarize_auth_mechanism(
+        parsed_auth.get("dkim", []), "dkim", from_domain
+    )
+    dmarc_view = _summarize_auth_mechanism(
+        parsed_auth.get("dmarc", []), "dmarc", from_domain
+    )
 
     spf_status = _normalize_auth_status(spf_view.get("status"))
     dkim_status = _normalize_auth_status(dkim_view.get("status"))
@@ -2431,8 +2478,14 @@ def check_header_spoof(
     spf_domain = spf_view.get("domain")
     dkim_domain = dkim_view.get("domain")
 
-    spf_aligned = bool(spf_view.get("aligned")) if spf_view.get("aligned") is not None else False
-    dkim_aligned = bool(dkim_view.get("aligned")) if dkim_view.get("aligned") is not None else False
+    spf_aligned = (
+        bool(spf_view.get("aligned")) if spf_view.get("aligned") is not None else False
+    )
+    dkim_aligned = (
+        bool(dkim_view.get("aligned"))
+        if dkim_view.get("aligned") is not None
+        else False
+    )
 
     dmarc_alignment_result = "none"
     if dmarc_status == "pass":
@@ -2451,12 +2504,16 @@ def check_header_spoof(
         "spf": {
             "status": spf_status,
             "domain": spf_domain,
-            "aligned": bool(spf_aligned) if spf_view.get("aligned") is not None else None,
+            "aligned": (
+                bool(spf_aligned) if spf_view.get("aligned") is not None else None
+            ),
         },
         "dkim": {
             "status": dkim_status,
             "signing_domain": dkim_domain,
-            "aligned": bool(dkim_aligned) if dkim_view.get("aligned") is not None else None,
+            "aligned": (
+                bool(dkim_aligned) if dkim_view.get("aligned") is not None else None
+            ),
         },
         "dmarc": {
             "status": dmarc_status,
@@ -2465,9 +2522,15 @@ def check_header_spoof(
         "arc": [
             {
                 "authserv_id": row.get("authserv_id"),
-                "spf": _summarize_auth_mechanism(row.get("spf", []), "spf", from_domain).get("status"),
-                "dkim": _summarize_auth_mechanism(row.get("dkim", []), "dkim", from_domain).get("status"),
-                "dmarc": _summarize_auth_mechanism(row.get("dmarc", []), "dmarc", from_domain).get("status"),
+                "spf": _summarize_auth_mechanism(
+                    row.get("spf", []), "spf", from_domain
+                ).get("status"),
+                "dkim": _summarize_auth_mechanism(
+                    row.get("dkim", []), "dkim", from_domain
+                ).get("status"),
+                "dmarc": _summarize_auth_mechanism(
+                    row.get("dmarc", []), "dmarc", from_domain
+                ).get("status"),
             }
             for row in parsed_arc
         ],
@@ -2475,7 +2538,9 @@ def check_header_spoof(
 
     mismatches: List[Dict[str, Any]] = []
 
-    def _add_mismatch(kind: str, left: Optional[str], right: Optional[str], reason: str) -> None:
+    def _add_mismatch(
+        kind: str, left: Optional[str], right: Optional[str], reason: str
+    ) -> None:
         if left and right and not _domains_relaxed_aligned(left, right):
             mismatches.append(
                 {
@@ -2525,11 +2590,15 @@ def check_header_spoof(
     from_analysis = domain_analysis.get("from", {})
     if from_analysis.get("homograph_detected"):
         spoofing_indicators.append("homograph_sender_domain")
-        reasoning.append("Sender domain contains confusable/mixed-script patterns associated with impersonation.")
+        reasoning.append(
+            "Sender domain contains confusable/mixed-script patterns associated with impersonation."
+        )
 
     if spf_status in _AUTH_PASS_RESULTS and spf_view.get("aligned") is False:
         spoofing_indicators.append("spf_pass_but_misaligned")
-        reasoning.append("SPF passed, but the authenticated domain does not align with Header From.")
+        reasoning.append(
+            "SPF passed, but the authenticated domain does not align with Header From."
+        )
     if dkim_status in _AUTH_PASS_RESULTS and dkim_view.get("aligned") is False:
         spoofing_indicators.append("dkim_pass_but_misaligned")
         reasoning.append("DKIM passed, but d= does not align with Header From.")
@@ -2546,7 +2615,13 @@ def check_header_spoof(
 
     origin_ip = parsed_received.get("origin_ip")
     origin_classification = parsed_received.get("ip_classification")
-    if origin_ip and origin_classification in {"private", "loopback", "link_local", "reserved_test", "reserved"}:
+    if origin_ip and origin_classification in {
+        "private",
+        "loopback",
+        "link_local",
+        "reserved_test",
+        "reserved",
+    }:
         if from_domain and not is_domain_whitelisted(from_domain):
             spoofing_indicators.append("suspicious_origin_infrastructure")
             reasoning.append(
@@ -2560,7 +2635,9 @@ def check_header_spoof(
         and dmarc_status in {"pass", "none"}
     )
     if forwarding_likely:
-        reasoning.append("Forwarding pattern detected: SPF failed while aligned DKIM passed.")
+        reasoning.append(
+            "Forwarding pattern detected: SPF failed while aligned DKIM passed."
+        )
 
     alignment_summary = (
         f"SPF={spf_status} ({'aligned' if spf_aligned else 'misaligned' if spf_view.get('aligned') is not None else 'n/a'}), "
@@ -2633,8 +2710,7 @@ def check_header_spoof(
     is_spoofed = bool(
         flags
         and not (
-            forwarding_likely
-            and (risk_evidence_count <= 2 or forwarding_only_signals)
+            forwarding_likely and (risk_evidence_count <= 2 or forwarding_only_signals)
         )
     )
 

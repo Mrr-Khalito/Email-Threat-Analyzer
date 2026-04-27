@@ -215,7 +215,9 @@ class DistilBERTModel:
 
         return unique_candidates
 
-    def _load_from_pretrained(self, pretrained_model_name_or_path: str, *, token: Optional[str] = None) -> None:
+    def _load_from_pretrained(
+        self, pretrained_model_name_or_path: str, *, token: Optional[str] = None
+    ) -> None:
         if AutoTokenizer is None:
             raise RuntimeError(
                 "AutoTokenizer is unavailable; transformers library failed to import."
@@ -754,7 +756,11 @@ def initialize_distilbert_model(
             if model.available:
                 logger.info(
                     "DistilBERT initialization complete via %s (%s)",
-                    "local model" if model.model_source == "local" else "Hugging Face repo",
+                    (
+                        "local model"
+                        if model.model_source == "local"
+                        else "Hugging Face repo"
+                    ),
                     model.model_path or model.hf_repo_id,
                 )
             else:

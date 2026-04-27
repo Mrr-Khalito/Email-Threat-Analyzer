@@ -72,6 +72,18 @@ function toStringArray(value: unknown): string[] {
     .filter(Boolean);
 }
 
+function toRecommendationArray(value: unknown): any[] {
+  if (!Array.isArray(value)) return [];
+
+  return value.filter((item) => {
+    if (typeof item === "object" && item !== null) {
+      return "severity" in item && "message" in item && "action" in item;
+    }
+
+    return typeof item === "string" && String(item).trim();
+  });
+}
+
 function toNumber(value: unknown, fallback = 0): number {
   const n = typeof value === "number" ? value : Number(value);
   return Number.isFinite(n) ? n : fallback;
@@ -149,8 +161,8 @@ function normalizeResponse(data: unknown): AnalysisResult {
   const suspiciousWords = uniqueStrings(
     toStringArray(signalsObj?.suspicious_words ?? obj.suspicious_words),
   );
-  const recommendations = uniqueStrings(
-    toStringArray(obj.recommendations ?? obj.suggestions),
+  const recommendations = toRecommendationArray(
+    obj.recommendations ?? obj.suggestions,
   );
 
   return {

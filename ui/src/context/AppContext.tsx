@@ -65,7 +65,10 @@ export type AnalysisResult = {
       quishing_hints?: string[];
     };
   };
-  recommendations: string[];
+  recommendations: (
+    | string
+    | { severity: string; category: string; message: string; action: string }
+  )[];
   debug?: Record<string, unknown>;
 };
 

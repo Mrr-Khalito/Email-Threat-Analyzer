@@ -1473,7 +1473,7 @@ def compute_auth_technical_score(parsed_auth: Dict[str, Any]) -> Dict[str, Any]:
 
 def parse_received_headers(received_headers: Sequence[str]) -> Dict[str, Any]:
     try:
-        return u.parse_received_headers(received_headers)
+        return u.parse_received_headers(list(received_headers or []))
     except Exception:
         hops: List[Dict[str, Any]] = []
         ips_found: List[Dict[str, Any]] = []
@@ -1605,7 +1605,9 @@ def check_header_spoof(
             from_header,
             reply_to_header,
             auth_results_header,
-            received_headers=received_headers,
+            received_headers=(
+                list(received_headers) if received_headers is not None else None
+            ),
             return_path_header=return_path_header,
             message_id_header=message_id_header,
             arc_auth_results_headers=arc_auth_results_headers,
@@ -1666,7 +1668,9 @@ def check_header_spoof(
                 pass
 
         auth_score = compute_auth_technical_score(parsed_auth)
-        breakdown = auth_score.get("breakdown", {}) if isinstance(auth_score, dict) else {}
+        breakdown = (
+            auth_score.get("breakdown", {}) if isinstance(auth_score, dict) else {}
+        )
         if auth_score.get("fail_count", 0) > 0:
             reasons.append(f"auth_technical_score:{auth_score['score']}")
 
@@ -1679,8 +1683,16 @@ def check_header_spoof(
             "return_path_domain": u.get_domain_from_email(return_path_header),
             "message_id_domain": None,
             "authentication": {
-                "spf": {"status": breakdown.get("spf"), "domain": None, "aligned": None},
-                "dkim": {"status": breakdown.get("dkim"), "signing_domain": None, "aligned": None},
+                "spf": {
+                    "status": breakdown.get("spf"),
+                    "domain": None,
+                    "aligned": None,
+                },
+                "dkim": {
+                    "status": breakdown.get("dkim"),
+                    "signing_domain": None,
+                    "aligned": None,
+                },
                 "dmarc": {"status": breakdown.get("dmarc"), "alignment_result": None},
                 "arc": [],
             },

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import multiprocessing as mp
+import multiprocessing.resource_tracker as rt
 import os
 import threading
 import time
@@ -53,6 +54,24 @@ def _install_resource_tracker_hooks() -> None:
             pass
         original_register(name, rtype)
 
+
+_MAILGUARD_SEMAPHORE_HOOK_INSTALLED = False
+
+
+def install_semaphore_tracker_hook() -> None:
+    global _MAILGUARD_SEMAPHORE_HOOK_INSTALLED
+
+    if _MAILGUARD_SEMAPHORE_HOOK_INSTALLED:
+        return
+
+    import multiprocessing.resource_tracker as rt
+
+    original_unregister = rt.unregister
+    original_register = rt.register
+
+    def _register(name: str, rtype: str) -> None:
+        return original_register(name, rtype)
+
     def _unregister(name: str, rtype: str) -> None:
         try:
             if rtype == "semaphore" and name:
@@ -60,11 +79,14 @@ def _install_resource_tracker_hooks() -> None:
                     _TRACKED_SEMAPHORES.discard(str(name))
         except Exception:
             pass
-        original_unregister(name, rtype)
 
+        return original_unregister(name, rtype)
+
+    # Patch safely (mypy-safe overrides)
     rt.register = _register  # type: ignore[assignment]
     rt.unregister = _unregister  # type: ignore[assignment]
-    rt._mailguard_semaphore_hook_installed = True
+
+    _MAILGUARD_SEMAPHORE_HOOK_INSTALLED = True
 
 
 def _drain_tracked_semaphores() -> None:

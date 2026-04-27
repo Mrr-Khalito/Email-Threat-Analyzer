@@ -700,8 +700,11 @@ def analyze_attachment_signals(attachments: Optional[List[Any]]) -> Dict[str, An
             is_attachment = bool(att.get("is_attachment", True))
             size = _safe_int(att.get("size", 0), 0)
             url_analysis_results = list(att.get("url_analysis_results") or [])
-            verdict_obj = att.get("verdict") if isinstance(att.get("verdict"), dict) else {}
-            attachment_verdict = _safe_lower(verdict_obj.get("label"))
+            verdict_raw = att.get("verdict")
+            verdict_obj: Dict[str, Any] = (
+                verdict_raw if isinstance(verdict_raw, dict) else {}
+            )
+            attachment_verdict = _safe_lower(verdict_obj.get("label", ""))
             attachment_verdict_score = _safe_int(verdict_obj.get("score", 0), 0)
         else:
             filename = str(att or "")

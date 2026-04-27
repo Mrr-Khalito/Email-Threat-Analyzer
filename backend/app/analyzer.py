@@ -4419,25 +4419,37 @@ def _normalize_recommendations_with_evidence(
     link_entries: Iterable[Dict[str, Any]],
     header_spoofing: Dict[str, Any],
     max_recommendations: int,
-) -> List[str]:
-    sanitized = [
-        _sanitize_recommendation_message(item) for item in (recommendations or [])
-    ]
-    deduped = _dedupe_recommendations(sanitized)
+) -> List[Dict[str, Any]]:
+    """
+    Normalize recommendations after deduplication.
+    """
+    if not recommendations:
+        return []
+
+    # Convert to list if needed
+    recs_list = (
+        list(recommendations)
+        if not isinstance(recommendations, list)
+        else recommendations
+    )
+
     classified = [_classify_link_entry(entry) for entry in link_entries or []]
     has_live_malicious = any(item.get("live_malicious") for item in classified)
     has_confirmed_spoof = bool((header_spoofing or {}).get("is_spoofed"))
 
-    filtered: List[str] = []
-    for rec in deduped:
-        text_l = _safe_lower(rec)
-        if (
-            "live url analysis marked a destination as malicious" in text_l
-            and not has_live_malicious
-        ):
+    filtered: List[Dict[str, Any]] = []
+    for rec in recs_list:
+        if not isinstance(rec, dict):
             continue
-        if "confirmed spoof" in text_l and not has_confirmed_spoof:
+
+        message = _safe_lower(rec.get("message", ""))
+
+        # Filter out recommendations that don't match evidence
+        if "live url analysis marked" in message and not has_live_malicious:
             continue
+        if "confirmed spoof" in message and not has_confirmed_spoof:
+            continue
+
         filtered.append(rec)
 
     return filtered[: max(1, max_recommendations)]
@@ -4607,13 +4619,17 @@ def _validate_report_schema(report: Dict[str, Any]) -> None:
     live_malicious_present = any(
         _classify_link_entry(link).get("live_malicious") for link in suspicious_links
     )
-    if (
-        any(
-            "live url analysis marked a destination as malicious" in _safe_lower(rec)
-            for rec in report.get("recommendations") or []
-        )
-        and not live_malicious_present
-    ):
+
+    # Check if any recommendation claims live malicious evidence
+    has_live_malicious_claim = False
+    for rec in report.get("recommendations") or []:
+        if isinstance(rec, dict):
+            message = _safe_lower(rec.get("message", ""))
+            if "live url analysis marked" in message or "live analysis" in message:
+                has_live_malicious_claim = True
+                break
+
+    if has_live_malicious_claim and not live_malicious_present:
         raise ValueError(
             "Recommendations claim live malicious URL evidence that is not present."
         )
@@ -4635,12 +4651,7 @@ def _normalize_text(text: str) -> str:
 
 
 def _is_duplicate(rec1: Dict[str, Any], rec2: Dict[str, Any]) -> bool:
-    """
-    Check if two recommendations are semantically equivalent.
 
-    Returns True if they describe the same problem/action combination,
-    based on normalized message content.
-    """
     msg1 = _normalize_text(rec1.get("message", ""))
     msg2 = _normalize_text(rec2.get("message", ""))
 
@@ -4661,14 +4672,7 @@ def _is_duplicate(rec1: Dict[str, Any], rec2: Dict[str, Any]) -> bool:
 
 
 def _merge_recommendations(recs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """
-    Merge duplicate recommendations while preserving highest severity.
 
-    Deduplication rules:
-    - Group by category
-    - Within category, remove duplicates keeping highest severity
-    - Preserve first occurrence if severity is equal
-    """
     if not recs:
         return []
 
@@ -4723,18 +4727,7 @@ def _build_recommendation(
     threat: str,
     action: str,
 ) -> Dict[str, Any]:
-    """
-    Build a structured recommendation object.
 
-    Args:
-        category: Unique category (malicious_link, attachment_risk, spoofing, etc.)
-        severity: One of "critical", "warning", "info"
-        threat: What is wrong (threat description)
-        action: What the user should do (action instruction)
-
-    Returns:
-        Structured recommendation dict
-    """
     return {
         "category": category,
         "severity": _safe_lower(severity),
@@ -4744,11 +4737,7 @@ def _build_recommendation(
 
 
 def _format_recommendation_legacy(rec: Dict[str, Any]) -> str:
-    """
-    Convert structured recommendation to legacy emoji-prefixed string format.
 
-    Maintains backward compatibility with existing output.
-    """
     severity = _safe_lower(rec.get("severity", "info"))
     message = _safe_str(rec.get("message", ""))
 
@@ -4775,18 +4764,8 @@ def generate_recommendations(
     content_analysis: Optional[Dict[str, Any]] = None,
     attachments: Optional[List[Dict[str, Any]]] = None,
     max_recommendations: int = MAX_RECOMMENDATIONS_DEFAULT,
-) -> List[str]:
-    """
-    Generate structured, deduplicated recommendations based on email analysis signals.
+) -> List[Dict[str, Any]]:
 
-    Refactored to produce clean, non-redundant, structured recommendations with:
-    - Severity-based categorization (critical, warning, info)
-    - Category-based deduplication (one per category)
-    - Clear separation of threat description vs. user action
-    - Deterministic sorting (severity → info order)
-
-    Returns legacy format (emoji-prefixed strings) for backward compatibility.
-    """
     domain_check = domain_check or {}
     header_spoof = header_spoof or {}
     content_analysis = content_analysis or {}
@@ -5176,11 +5155,8 @@ def generate_recommendations(
     )
 
     # === PHASE 11: FORMAT FOR OUTPUT  ===
-    # Convert structured format to legacy emoji-prefixed strings for backward compatibility
-    return [
-        _format_recommendation_legacy(rec)
-        for rec in sorted_recs[: max(1, max_recommendations)]
-    ]
+    # Return structured recommendations directly
+    return sorted_recs[: max(1, max_recommendations)]
 
 
 def _call_header_spoof(

@@ -99,7 +99,9 @@ URL_ANALYSIS_CACHE_MAX_ENTRIES = max(
     128,
     _env_int("URL_ANALYSIS_CACHE_MAX_ENTRIES", 4096),
 )
-DNS_LOOKUP_TIMEOUT_SECONDS = max(0.2, _env_float("URL_ANALYSIS_DNS_TIMEOUT_SECONDS", 1.0))
+DNS_LOOKUP_TIMEOUT_SECONDS = max(
+    0.2, _env_float("URL_ANALYSIS_DNS_TIMEOUT_SECONDS", 1.0)
+)
 
 _URL_ANALYSIS_RESULT_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _URL_ANALYSIS_CACHE_LOCK = threading.Lock()
@@ -767,7 +769,9 @@ async def _fetch_live_response_data(
                 headers=headers,
                 follow_redirects=True,
             ) as response:
-                body = await _read_response_preview_async(response, DEFAULT_MAX_BODY_BYTES)
+                body = await _read_response_preview_async(
+                    response, DEFAULT_MAX_BODY_BYTES
+                )
                 elapsed = round(time.monotonic() - started, 4)
 
                 history = [
@@ -1093,7 +1097,9 @@ async def _analyze_url_live_async(
                     action=action_url,
                     action_domain=action_domain,
                 )
-            if has_password and (lure_hits or has_email or is_shortener(normalized_url)):
+            if has_password and (
+                lure_hits or has_email or is_shortener(normalized_url)
+            ):
                 add(
                     "credential_capture_form",
                     22,
@@ -1140,9 +1146,13 @@ async def _analyze_url_live_async(
     elif verdict == "safe":
         summary = "Weak signals were observed, but not enough to justify a suspicious verdict."
     elif verdict == "suspicious":
-        summary = "The URL shows suspicious indicators that warrant manual verification."
+        summary = (
+            "The URL shows suspicious indicators that warrant manual verification."
+        )
     else:
-        summary = "The URL shows strong malicious indicators and should be treated as unsafe."
+        summary = (
+            "The URL shows strong malicious indicators and should be treated as unsafe."
+        )
 
     payload.update(
         {
@@ -1409,10 +1419,7 @@ async def analyze_urls_concurrent(
         logger.warning(
             "URL analysis error summary: count=%d sample=%s",
             status_counts.get("error", 0),
-            [
-                {"url": url, "error": err[:160]}
-                for url, err in error_samples
-            ],
+            [{"url": url, "error": err[:160]} for url, err in error_samples],
         )
     logger.info(
         "Completed URL analysis batch: analyzed=%d cache_hits=%d elapsed=%.2fs statuses=%s",
