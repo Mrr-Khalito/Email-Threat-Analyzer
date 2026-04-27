@@ -4443,9 +4443,12 @@ def _normalize_recommendations_with_evidence(
             continue
 
         message = _safe_lower(rec.get("message", ""))
+        category = _safe_lower(rec.get("category", ""))
 
         # Filter out recommendations that don't match evidence
-        if "live url analysis marked" in message and not has_live_malicious:
+        # Only malicious_link and phishing_qr categories require live malicious evidence
+        if category == "malicious_link" and not has_live_malicious:
+            # Skip malicious_link if no live malicious evidence present
             continue
         if "confirmed spoof" in message and not has_confirmed_spoof:
             continue
@@ -4624,8 +4627,9 @@ def _validate_report_schema(report: Dict[str, Any]) -> None:
     has_live_malicious_claim = False
     for rec in report.get("recommendations") or []:
         if isinstance(rec, dict):
-            message = _safe_lower(rec.get("message", ""))
-            if "live url analysis marked" in message or "live analysis" in message:
+            category = _safe_lower(rec.get("category", ""))
+            # Only malicious_link category requires live malicious evidence
+            if category == "malicious_link":
                 has_live_malicious_claim = True
                 break
 
