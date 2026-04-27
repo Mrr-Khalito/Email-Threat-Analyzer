@@ -1823,6 +1823,37 @@ def _extract_visible_and_hidden_html_dom(
         else:
             visible_chunks.append(text)
 
+    for link_tag in soup.find_all("a"):
+        href = _safe_str(link_tag.get("href") or "").strip()
+        if not href:
+            continue
+
+        # Get the visible text content of the link
+        link_text = _safe_str(link_tag.get_text(" ")).strip()
+        if not link_text:
+            continue
+
+        # Normalize both for comparison (extract domain/URL patterns)
+        link_text_lower = link_text.lower()
+        href_lower = href.lower()
+
+        # Check if link text looks like a URL (contains :// or www. or is a domain-like pattern)
+        text_looks_like_url = (
+            "://" in link_text_lower
+            or "www." in link_text_lower
+            or (
+                "." in link_text_lower
+                and not " " in link_text_lower
+                and len(link_text_lower) > 5
+            )
+        )
+
+        # If visible text looks like a URL but doesn't match the actual href, it's deceptive
+        if text_looks_like_url and link_text_lower != href_lower:
+            # Extract just the domain/URL part for cleaner flagging
+            deceptive_indicator = f"Link text '{link_text}' → href '{href}'"
+            hidden_chunks.append(deceptive_indicator)
+
     # Primary attribute extraction by tag type.
     for tag in soup.find_all(True):
         tag_name = _safe_lower(getattr(tag, "name", ""))
