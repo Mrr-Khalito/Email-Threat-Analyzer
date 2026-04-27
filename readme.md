@@ -1,44 +1,79 @@
-AI-Powered MailGuardAI.
-================================
-phishing-analyzer/
-├── frontend/
-│   └── src/
-│       ├── App.tsx                    # Main application component
-│       ├── main.tsx                   # App entry point (Vite + React)
-│       ├── components/
-│       │   ├── EmailInput.tsx         # Email text input + analyze button
-│       │   ├── ScoreDisplay.tsx       # Risk score + explanation
-│       │   ├── Recommendations.tsx    # Safety guidance based on analysis
-│       │   ├── SuspiciousLinks.tsx    # Extracted URLs preview
-│       │   └── ThemeToggle.tsx        # Optional light/dark mode switch
-│       └── styles/
-│           └── globals.css            # Tailwind + custom UI styling
-│
+# MailGuardAI
+
+MailGuardAI is a full-stack phishing email analysis system.
+It combines rule-based security checks with DistilBERT inference to classify email risk and return explainable signals.
+
+## Features
+- Analyze raw email text for phishing risk.
+- Composite risk scoring (`Safe`, `Low`, `Medium`, `High`, `Critical`).
+- URL intelligence (domain heuristics + live checks with timeout safeguards).
+- Header spoofing and domain mismatch detection.
+- Attachment and QR (quishing) signal analysis.
+- Actionable recommendations in the response.
+- Web dashboard with analysis history and JSON export.
+
+## Tech Stack
+- Frontend: React, TypeScript, Vite, Tailwind CSS
+- Backend: FastAPI, Uvicorn, Pydantic
+- AI/NLP: Transformers, PyTorch, DistilBERT
+
+## Project Structure
+```text
+Email-Threat-Analyzer/
 ├── backend/
 │   ├── app/
-│   │   ├── main.py                    # FastAPI routes and API entrypoint
-│   │   ├── analyzer.py                # Combines rule-based checks + AI output
-│   │   ├── scoring.py                 # Merges signals → produces final risk %
-│   │   ├── distilbert_model.py        # Loads DistilBERT + runs phishing inference
-│   │   ├── nlp_rules.py               # Keyword and suspicious-pattern detectors
-│   │   ├── utils.py                   # Email parsing, URL extraction, headers
-│   │   └── __init__.py                # Makes 'app' a Python module
-│   ├── requirements.txt               # FastAPI, transformers, torch, etc.
-│   └── data/
-│       ├── phishing_keywords.txt      # High-risk words/phrases
-│       ├── domain_blacklist.txt       # Suspicious or known-bad domains
-│       └── sample_emails.txt          # Optional demo/testing data
-│
-├── README.md
-└── .gitignore
+│   ├── data/
+│   └── distliBERT/
+├── ui/
+```
 
-🧠 AI Model:DistilBERT:Distilbert-base-uncased
-i)Detects phishing intent from text
-ii)Classifies email content as benign or malicious
-iii)Extracts semantic meaning (not just keywords)
+## Quick Start
 
+### 1) Backend
+```bash
+cd backend
+python -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip
+pip install -r requirements.txt
+uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+```
 
-AI/NLP:
-i)DistilBERT for phishing detection
-ii)Keyword-based heuristics
-iii)URL analysis & domain intelligence
+### 2) Frontend
+```bash
+cd ui
+npm install
+npm run dev
+```
+
+Open: `http://localhost:5173`
+
+## API (Core)
+- `GET /health` - service and model status
+- `GET /ready` - readiness check
+- `POST /analyze` - analyze email text
+- `POST /analyze-file` - analyze `.txt`/`.eml` upload
+
+### Analyze Example
+```bash
+curl -X POST http://localhost:8000/analyze \
+	-H "Content-Type: application/json" \
+	-d '{"email_text":"From: test@example.com\nSubject: Verify account\n\nClick here to verify your account."}'
+```
+
+## Configuration
+Useful environment variables include:
+- `VITE_API_BASE_URL`
+- `MAX_EMAIL_TEXT_CHARS`
+- `MAX_UPLOAD_BYTES`
+- `PHISHING_THRESHOLD`
+- `DISTILBERT_MODEL_PATH`
+- `DISTILBERT_HF_TOKEN`
+
+## Notes
+- Model and training assets are in `backend/distliBERT/`.
+- Rule/heuristic data is in `backend/data/`.
+- UI screenshots and logo are in `MailGuardAi-Images/`.
+
+## License
+No license file is currently included in this repository.
