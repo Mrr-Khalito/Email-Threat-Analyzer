@@ -227,37 +227,35 @@
     flex-shrink: 0;
     border-bottom: 1px solid hsl(var(--sidebar-border));
     background: color-mix(in srgb, hsl(var(--sidebar-bg)) 100%, transparent);
-    backdrop-filter: blur(14px);
+    backdrop-filter: blur(18px) saturate(150%);
+    -webkit-backdrop-filter: blur(18px) saturate(150%);
   }
 
-  /* Sidebar navigation layout and branding. */
   .sidebar-shell {
     display: flex;
     flex-direction: column;
+    min-height: 100%;
   }
 
-  /* Sidebar navigation layout and branding. */
   .sidebar-top {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 0.8rem;
-    padding: 0.8rem;
+    gap: 0.9rem;
+    padding: 0.9rem;
   }
 
-  /* Sidebar navigation layout and branding. */
   .sidebar-brand {
     display: flex;
     min-width: 0;
     align-items: center;
-    gap: 0.6rem;
+    gap: 0.75rem;
   }
 
-  /* Sidebar navigation layout and branding. */
   .sidebar-logo {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 0.6rem;
   }
 
   .sidebar-logo-img {
@@ -267,97 +265,94 @@
     border-radius: 0.65rem;
   }
 
-  /* Sidebar navigation layout and branding. */
   .sidebar-logo-text {
     font-size: 1rem;
-    font-weight: 700;
-    line-height: 1;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    color: hsl(var(--foreground));
   }
 
-  /* Sidebar navigation layout and branding. */
   .sidebar-brand-copy {
     min-width: 0;
   }
 
-  /* Sidebar navigation layout and branding. */
   .sidebar-brand-title {
     font-size: 0.95rem;
-    font-weight: 650;
-    color: hsl(var(--text-primary));
+    font-weight: 700;
+    color: hsl(var(--foreground));
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
 
-  /* Sidebar navigation layout and branding. */
   .sidebar-theme-mobile {
     display: block;
   }
 
-  /* Sidebar navigation layout and branding. */
   .sidebar-nav {
-    padding: 0 0.6rem 0.6rem;
+    padding: 0 0.65rem 0.65rem;
   }
 
-  /* Sidebar navigation layout and branding. */
   .sidebar-nav-list {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 0.4rem;
+    gap: 0.45rem;
   }
 
-  /* Sidebar navigation layout and branding. */
   .sidebar-nav-btn {
     justify-content: flex-start;
-    padding: 0.75rem 1rem;
+    padding: 0.8rem 0.95rem;
     text-align: left;
-    border-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 0.95rem;
     color: hsl(var(--text-secondary));
     background: transparent;
+    transition: background-color 180ms ease, color 180ms ease, border-color 180ms ease, transform 180ms ease, box-shadow 180ms ease;
   }
 
-  /* Sidebar navigation layout and branding. */
+  .sidebar-nav-btn:hover {
+    border-color: color-mix(in srgb, hsl(var(--line-strong)) 82%, transparent);
+    background: color-mix(in srgb, hsl(var(--surface-2)) 86%, transparent);
+    color: hsl(var(--foreground));
+    transform: translateY(-1px);
+    box-shadow: var(--shadow-soft);
+  }
+
+  .sidebar-nav-btn.is-active {
+    border-color: color-mix(in srgb, hsl(var(--primary)) 42%, transparent);
+    background:
+      linear-gradient(135deg,
+        color-mix(in srgb, hsl(var(--primary)) 16%, transparent) 0%,
+        color-mix(in srgb, hsl(var(--primary)) 10%, transparent) 100%);
+    color: hsl(var(--foreground));
+    box-shadow: 0 10px 24px color-mix(in srgb, hsl(var(--primary)) 12%, transparent);
+  }
+
   .sidebar-nav-icon {
     font-size: 1rem;
     line-height: 1;
   }
 
-  /* Sidebar navigation layout and branding. */
   .sidebar-nav-label {
     display: none;
+    font-size: 0.88rem;
+    font-weight: 650;
   }
 
-  /* Sidebar navigation layout and branding. */
-  .sidebar-nav-btn:hover {
-    border-color: color-mix(in srgb, hsl(var(--line-strong)) 86%, transparent);
-    background: color-mix(in srgb, hsl(var(--surface-2)) 72%, transparent);
-    color: hsl(var(--text-primary));
-  }
-
-  /* Sidebar navigation layout and branding. */
-  .sidebar-nav-btn.is-active {
-    border-color: color-mix(in srgb, hsl(var(--primary)) 44%, transparent);
-    background: color-mix(in srgb, hsl(var(--primary)) 16%, transparent);
-    color: hsl(var(--text-primary));
-  }
-
-  /* Sidebar navigation layout and branding. */
   .sidebar-footer {
     display: none;
     align-items: center;
     justify-content: space-between;
     gap: 0.75rem;
-    border-top: 1px solid hsl(var(--line));
+    border-top: 1px solid hsl(var(--sidebar-border));
     padding: 1rem;
   }
 
-  /* Sidebar navigation layout and branding. */
   .sidebar-footer-copy {
     display: grid;
-    gap: 0.22rem;
+    gap: 0.25rem;
   }
 
-  /* Sidebar navigation layout and branding. */
   .sidebar-footer-note {
     font-size: 0.88rem;
     color: hsl(var(--text-secondary));
