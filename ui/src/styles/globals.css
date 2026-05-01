@@ -4,45 +4,43 @@
 @layer base {
   :root {
     color-scheme: light;
-    --background: 217 35% 96%;
-    --foreground: 224 47% 10%;
+    --background: 206 34% 96%;
+    --foreground: 222 45% 11%;
     --card: 0 0% 100%;
-    --card-foreground: 224 47% 10%;
-    --muted: 214 30% 92%;
-    --muted-foreground: 216 20% 38%;
-    --border: 214 28% 86%;
-    --input: 214 28% 86%;
-    --ring: 188 94% 43%;
-    --primary: 188 94% 43%;
+    --card-foreground: 222 45% 11%;
+    --muted: 209 28% 92%;
+    --muted-foreground: 216 16% 41%;
+    --border: 210 22% 84%;
+    --input: 210 22% 84%;
+    --ring: 200 88% 46%;
+    --primary: 200 88% 46%;
     --primary-foreground: 226 45% 8%;
-    --danger: 0 84% 60%;
-    --warning: 38 92% 58%;
-    --safe: 149 56% 44%;
-    --technical: 188 94% 43%;
-    --linguistic: 264 90% 63%;
-    --social: 38 92% 58%;
-    --domain: 160 84% 39%;
-    --ai: 199 89% 48%;
-
+    --danger: 0 82% 60%;
+    --warning: 38 92% 57%;
+    --safe: 149 56% 42%;
+    --technical: 200 88% 46%;
+    --linguistic: 264 84% 62%;
+    --social: 38 92% 57%;
+    --domain: 160 82% 38%;
+    --ai: 194 90% 48%;
     --surface-1: 0 0% 100%;
-    --surface-2: 216 26% 94%;
-    --surface-3: 217 30% 90%;
-    --text-primary: 224 47% 10%;
-    --text-secondary: 216 20% 38%;
-    --text-tertiary: 216 15% 48%;
-    --line: 214 28% 84%;
-    --line-strong: 214 28% 74%;
+    --surface-2: 210 26% 94%;
+    --surface-3: 211 22% 90%;
+    --text-primary: 222 45% 11%;
+    --text-secondary: 216 16% 41%;
+    --text-tertiary: 216 12% 50%;
+    --line: 210 22% 82%;
+    --line-strong: 210 22% 72%;
     --overlay: 220 43% 12% / 0.56;
-    --link: 199 89% 42%;
-    --sidebar-bg: 0 0% 100% / 0.72;
-    --sidebar-border: 214 28% 86%;
-    --shadow-card: 0 24px 52px rgba(15, 23, 42, 0.08);
-    --shadow-elevated: 0 26px 70px rgba(15, 23, 42, 0.14);
-
+    --link: 200 88% 46%;
+    --sidebar-bg: 0 0% 100% / 0.74;
+    --sidebar-border: 210 22% 84%;
+    --shadow-card: 0 22px 46px rgba(15, 23, 42, 0.08);
+    --shadow-elevated: 0 24px 66px rgba(15, 23, 42, 0.13);
     --app-bg:
-      radial-gradient(circle at 6% 0%, color-mix(in srgb, hsl(var(--primary)) 22%, transparent) 0%, transparent 30%),
-      radial-gradient(circle at 95% 8%, color-mix(in srgb, hsl(var(--ai)) 16%, transparent) 0%, transparent 26%),
-      linear-gradient(180deg, hsl(var(--background)) 0%, color-mix(in srgb, hsl(var(--background)) 95%, hsl(var(--primary)) 5%) 100%);
+      radial-gradient(circle at 8% 0%, color-mix(in srgb, hsl(var(--primary)) 12%, transparent) 0%, transparent 28%),
+      radial-gradient(circle at 94% 10%, color-mix(in srgb, hsl(var(--ai)) 10%, transparent) 0%, transparent 24%),
+      linear-gradient(180deg, hsl(var(--background)) 0%, color-mix(in srgb, hsl(var(--background)) 94%, hsl(var(--primary)) 6%) 100%);
   }
 
   html.dark {
