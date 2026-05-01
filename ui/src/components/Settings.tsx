@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import { useTheme } from "../context/ThemeContext";
 import { useAppContext } from "../context/AppContext";
 import Toggle from "./Toggle";
@@ -30,6 +30,23 @@ const Settings: React.FC = () => {
     clearHistory();
     setShowClearConfirm(false);
   };
+
+  const [status, setStatus] = useState<"online" | "offline">(
+    navigator.onLine ? "online" : "offline",
+  );
+
+  useEffect(() => {
+    const handleOnline = () => setStatus("online");
+    const handleOffline = () => setStatus("offline");
+
+    window.addEventListener("online", handleOnline);
+    window.addEventListener("offline", handleOffline);
+
+    return () => {
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener("offline", handleOffline);
+    };
+  }, []);
 
   return (
     <div className="view-stack">
@@ -170,8 +187,15 @@ const Settings: React.FC = () => {
           <CardBody>
             <p className="kicker">Status</p>
             <p className="settings-meta-status">
-              <span className="tone-dot tone-dot--ready" />
-              Ready
+              <span
+                className={cx(
+                  "tone-dot",
+                  status === "online"
+                    ? "tone-dot--online"
+                    : "tone-dot--offline",
+                )}
+              />
+              {status === "online" ? "Online" : "Offline"}
             </p>
           </CardBody>
         </Card>

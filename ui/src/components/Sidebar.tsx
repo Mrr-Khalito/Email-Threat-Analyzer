@@ -26,7 +26,7 @@ const Sidebar: React.FC = () => {
             />
           </div>
           <div className="sidebar-brand-copy">
-            <div className="kicker">Mail</div>
+            <div className="sidebar-brand-title">Mail</div>
             <div className="sidebar-brand-title">Guard AI</div>
           </div>
         </div>

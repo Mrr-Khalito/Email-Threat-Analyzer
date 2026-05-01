@@ -1806,8 +1806,12 @@
   }
 
   /* Theme/status dot indicators in settings summary cards. */
-  .tone-dot--ready {
+  .tone-dot--online {
     background: hsl(var(--safe));
+  }
+
+  .tone-dot--offline {
+    background: hsl(var(--danger));
   }
 
   /* Toggle switch control and descriptive copy styling. */
