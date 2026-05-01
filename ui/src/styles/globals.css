@@ -261,9 +261,10 @@
   }
 
   .sidebar-logo-img {
-    height: 32px;
-    width: 32px;
+    width: 2rem;
+    height: 2rem;
     object-fit: contain;
+    border-radius: 0.65rem;
   }
 
   /* Sidebar navigation layout and branding. */
